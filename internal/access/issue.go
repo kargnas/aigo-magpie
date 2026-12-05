@@ -492,7 +492,8 @@ func foldModels(child, issuer []string) []string {
 // foldAccounts holds a child to the issuer's accounts too: of each
 // provider the issuer names accounts of, the child's own of them that the
 // issuer has, else the issuer's; the child's of other providers as given.
-// An account either keeps out stays out (LeiWang_2000 on X).
+// An account either keeps out stays out (LeiWang_2000 on X). Either list
+// holding ClosedList keeps only the accounts it names.
 func foldAccounts(child, issuer []string) []string {
 	if len(issuer) == 0 {
 		return child
@@ -512,6 +513,11 @@ func foldAccounts(child, issuer []string) []string {
 	out := foldUsed(cu, pu)
 	if len(po) > 0 {
 		out = slices.DeleteFunc(out, func(a string) bool { return !(Identity{Accounts: po}).allowsEntry(a) })
+	}
+	for _, used := range [][]string{cu, pu} {
+		if slices.Contains(used, ClosedList) {
+			out = slices.DeleteFunc(out, func(a string) bool { return !(Identity{Accounts: used}).allowsEntry(a) })
+		}
 	}
 	for _, a := range append(co, po...) {
 		if !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, a) }) {

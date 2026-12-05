@@ -27,6 +27,9 @@ import (
 // keeps them out (AccountGroup, LeiWang_2000 on X): the group named by
 // its id or name, kept by its id, so a group renamed or changed is the
 // key's as it is then.
+//
+// The entry ClosedList, "*/-", names every provider: the key uses the
+// accounts the list names and no other provider's (AllowsAccount).
 func CleanAccounts(in []string) ([]string, error) {
 	var cleaned []string
 	var groups []AccountGroup
@@ -34,6 +37,12 @@ func CleanAccounts(in []string) ([]string, error) {
 	for _, a := range in {
 		a = strings.TrimSpace(a)
 		if a == "" {
+			continue
+		}
+		if a == ClosedList {
+			if !slices.Contains(cleaned, a) {
+				cleaned = append(cleaned, a)
+			}
 			continue
 		}
 		if rest, _ := strings.CutPrefix(a, ExcludeMark); strings.HasPrefix(rest, GroupMark) {
@@ -114,6 +123,12 @@ func CleanAccounts(in []string) ([]string, error) {
 	return out, nil
 }
 
+// ClosedList is the entry that names every provider (AIGO fork): a list
+// holding it holds the key to the accounts it names, of every provider,
+// one added after the key was saved too, and a provider with no account
+// to none. A magpie without it refuses the list (CleanAccounts).
+const ClosedList = "*/-"
+
 // ExcludeMark starts an entry's account to keep the key off it:
 // "<provider>/!<ref>" (LeiWang_2000 on X). A magpie older than the mark
 // reads it as an account no provider has, which holds the key to none of
@@ -164,9 +179,9 @@ func picksAccounts(accounts []string) bool {
 // accounts are. The list holds a key to some accounts **of the providers
 // it names**: a provider it names no account of, the key uses as it
 // always did, its every account and key. Any, for a key that lists none.
-// An account the list keeps out ("<provider>/!<ref>") is never one, and
-// keeps the key off no other: every account its provider signs in later
-// is one the key may use.
+// A list holding ClosedList names every provider. An account the list
+// keeps out ("<provider>/!<ref>") is never one, and keeps the key off no
+// other: every account its provider signs in later is one the key may use.
 func (who Identity) AllowsAccount(pid, ref string) bool {
 	if len(who.Accounts) == 0 {
 		return true
@@ -188,7 +203,7 @@ func (who Identity) AllowsAccount(pid, ref string) bool {
 		}
 		if a == key {
 			used = true
-		} else if p, _ := cutEntry(a); p != "" && p == pid {
+		} else if p, _ := cutEntry(a); p != "" && (p == pid || a == ClosedList) {
 			named = true
 		}
 	}
