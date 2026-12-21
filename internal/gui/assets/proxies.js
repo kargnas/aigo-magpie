@@ -121,6 +121,7 @@ window.renderSavedProxies = function (s) {
     add.onclick = () => { proxyForm = { id: "", kind: "proxy", name: "", url: "", user: "", hasPass: false }; renderSettings(); };
     r.append(el("div", "who", ""), el("div", "val"));
     r.lastChild.append(add);
+    import("./aigoproxies.js").then(() => window.aigoProxyImportBtn(r.lastChild, s.proxies || [], done), () => {});
     box.append(r);
   }
 };
@@ -180,6 +181,7 @@ function proxyFormRow(done) {
   }
   const val = el("div", "proxy-controls");
   val.append(name, url, user, pass, cancel, save);
+  if (!ssh) import("./aigoproxies.js").then(() => window.aigoProxyAttach(val, url, { nameInput: name }), () => {});
   r.append(kind, val);
   if (ssh) {
     // the key and the server's trusted host key: set by few, so folded

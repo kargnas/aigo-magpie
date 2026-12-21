@@ -264,6 +264,7 @@ function signInProxyForm(sub) {
   form.onsubmit = submit;
   go.onclick = submit;
   form.append(inp, go, login);
+  import("./aigoproxies.js").then(() => window.aigoProxyAttach(form, inp), () => {});
   setTimeout(() => { if (inp.isConnected) inp.focus({ preventScroll: true }); });
   return form;
 }

@@ -7929,6 +7929,7 @@ function proxyPicker() {
   place(draft.proxyMode || "");
   const row = el("div", "proxy-row");
   row.append(seg, addr, saved);
+  import("./aigoproxies.js").then(() => window.aigoProxyAttach(row, addr), () => {});
   box.append(row, login, hint);
   // its Test is in proxies.js (IcyLiqu1d on X)
   (!prefs || savedProxyList().length) && import("./proxies.js").then(() => proxyPickTest(box, saved, hint), () => {});
@@ -8395,6 +8396,7 @@ function proxyLine(it) {
   place(cur.mode || "");
   const row = el("div", "proxy-row");
   row.append(seg, addr, saved);
+  import("./aigoproxies.js").then(() => window.aigoProxyAttach(row, addr), () => {});
   line.append(who, row, login);
   return line;
 }
@@ -20963,6 +20965,7 @@ function proxyRow(s, keep, o) {
     apply.onblur = saveOnLeave;
     auth.append(username, password, apply);
     row.append(i);
+    import("./aigoproxies.js").then(() => window.aigoProxyAttach(row, i, { onPointerDown: () => { picking = true; }, onPick: () => save() }), () => {});
     box.append(auth);
     if (o.state.custom) queueMicrotask(() => i.focus());
   }
