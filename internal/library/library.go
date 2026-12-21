@@ -17,6 +17,7 @@ import (
 
 	"github.com/yetone/magpie/internal/capre"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -74,6 +75,11 @@ type Library struct {
 	// git repository has changed (0xYaCo on X, skill_autoupdate.go). This
 	// computer's own: Collect doesn't carry it
 	AutoUpdateSkills bool `json:"autoUpdateSkills,omitempty"`
+	// SkillOwnWay is how an agent's own skill by a library skill's name
+	// is settled: OwnKeep, OwnLibrary, or OwnAsk ("" until the user
+	// chooses; #9872, skill_ownway.go). This computer's own: Collect
+	// doesn't carry it
+	SkillOwnWay string `json:"skillOwnWay,omitempty"`
 	// MCPHub gives each agent that can reach it magpie's one MCP server,
 	// which hands each call on to the library's servers ticked for it, in
 	// place of their own entries (#2679, mcp_hub.go)
@@ -124,11 +130,24 @@ type Library struct {
 	// install, or set aside after a check. A check offers only the others
 	// as new (skillnew.go).
 	SeenSkills map[string][]string `json:"seenSkills,omitempty"`
+	// WholeDirs are, by SeenSkills' keys, the folders there the user took
+	// whole: two or more of a folder's skills picked in one install from
+	// the picker, which left none of it out (tookWhole). An update takes
+	// in by itself the skills such a folder adds later (takesAll).
+	// Separate installs that come to cover a folder, the market's one
+	// skill at a time among them, never make one (#9244). This computer's
+	// own, as SeenSkills is.
+	WholeDirs map[string][]string `json:"wholeDirs,omitempty"`
 	// FoundLeft are the skills found in the agents that the user left
 	// where they are when the page offered to take them over: not offered
 	// as new again (skill_takeover.go). This computer's own: Collect
 	// doesn't carry it
 	FoundLeft []string `json:"foundLeft,omitempty"`
+	// FoundSkip are the agents the user left out of finding skills in the
+	// agents (foundSkills, windy on Discord): none of their skills is
+	// listed under the agents' own or offered to take over. None by
+	// default. This computer's own, as FoundLeft is
+	FoundSkip []string `json:"foundSkip,omitempty"`
 	// kept is where a change put what it kept aside before the sync, for
 	// the sync to keep the agents' files beside it
 	kept *backups
@@ -150,6 +169,13 @@ type Library struct {
 	// olds are the old copies of skills found in each folder this
 	// change looked in, by skill (skills_old.go)
 	olds map[string]map[string][]string
+	// instrFiles are the agents' instructions files as instrFile found
+	// them this change, by path, and instrStats those that are there
+	instrFiles map[string]string
+	instrStats []instrStat
+	// draft is the page's texts not saved yet, which a preview reads in
+	// place of those kept (instr_pack.go); nil everywhere else
+	draft *instrDraft
 	// from is the file it was read from, and save writes there: a sync or
 	// a read holds what it read through slow work (an agent's files in
 	// WSL, a remote magpie that doesn't answer), and with the file named
@@ -200,6 +226,15 @@ type InstrSet struct {
 	// went to every agent, and an agent switched on to every set for
 	// every one).
 	Picked bool `json:"picked,omitempty"`
+	// Subs are the set's sub-rules, by their path in the set ("testing.md",
+	// "guides/style.md"): each a file of its own beside its main text,
+	// kept in instruction-sets/<id>/, and written beside the agent's file
+	// rather than into it, linked from the main text (instr_pack.go;
+	// 噜噜噜~ on Discord)
+	Subs []string `json:"subs,omitempty"`
+	// SubLocked names the sub-rules in Subs locked against accidental edits,
+	// moves or removal until unlocked (噜噜噜~ on Discord).
+	SubLocked []string `json:"subLocked,omitempty"`
 }
 
 // Applied is what magpie last wrote into one agent.
@@ -238,6 +273,9 @@ type Applied struct {
 	// Rules are the files magpie wrote for the rules, kept as Subagents
 	// are
 	Rules []SubagentFile `json:"rules,omitempty"`
+	// InstrFiles are the sub-rules' files magpie wrote beside the agent's
+	// instructions file (instr_pack.go), kept as Subagents are
+	InstrFiles []SubagentFile `json:"instrFiles,omitempty"`
 	// Startup is, for each server, the startup timeout magpie wrote in its
 	// entry (Codex's startup_timeout_sec): one there other than this is
 	// the user's
@@ -272,7 +310,7 @@ type Applied struct {
 func (a *Applied) empty() bool {
 	return !a.Instructions && a.InstrHash == "" && len(a.MCP) == 0 && len(a.Managed) == 0 && len(a.Skills) == 0 &&
 		len(a.ToolsOff) == 0 && len(a.ToolRules) == 0 && !a.ArtifactOwn && len(a.Hooks) == 0 && len(a.Env) == 0 &&
-		len(a.Subagents) == 0 && len(a.Commands) == 0 && len(a.Rules) == 0 && len(a.Startup) == 0 && len(a.Calls) == 0 && len(a.Picked) == 0 && !a.Router && len(a.RouterRules) == 0 && len(a.RouterCommands) == 0
+		len(a.Subagents) == 0 && len(a.Commands) == 0 && len(a.Rules) == 0 && len(a.InstrFiles) == 0 && len(a.Startup) == 0 && len(a.Calls) == 0 && len(a.Picked) == 0 && !a.Router && len(a.RouterRules) == 0 && len(a.RouterCommands) == 0
 }
 
 var mu lock // one change at a time, from the page or the CLI's process
@@ -320,6 +358,26 @@ func readSaved() (*Library, error) {
 		}
 	}
 	return l, nil
+}
+
+// hubOn is whether the saved library has the MCP hub on (MCPHub), read
+// once each time the file changes. The gateway asks it on every request
+// to the hub, and reading the whole library for it each time was 30 MB
+// of what a live magpie allocated in 35 minutes.
+func hubOn() bool {
+	savedMu.RLock()
+	defer savedMu.RUnlock()
+	on, err := filememo.ReadNow("library mcp hub", path(), func(b []byte) (bool, error) {
+		var l struct {
+			MCPHub bool `json:"mcpHub"`
+		}
+		if b = edit.TrimBOM(b); len(b) == 0 {
+			return false, nil
+		}
+		err := json.Unmarshal(b, &l)
+		return l.MCPHub, err
+	})
+	return err == nil && on
 }
 
 func load() (*Library, error) {
@@ -549,6 +607,9 @@ func changeLocked(f func(l *Library) error, mcp bool) (*Result, error) {
 	} else {
 		res = l.sync()
 	}
+	// a plugin given to or taken from an agent with plugins of its own
+	// is installed or taken out there in the background (plugin_native.go)
+	l.kickNative()
 	return res, l.save()
 }
 

@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,22 @@ func fakeBun(args []string) error {
 		for n, s := range deps {
 			if s == spec && lock[n] != "" {
 				return nil // as bun: the lock's commit stays
+			}
+		}
+		// a manifest download the registry closed the connection on, as
+		// Bun 1.4.2 says it: nothing written ($MAGPIE_FAKE_BUN_CUT: a file
+		// holding how many adds of an npm package it cuts; plugins#2263)
+		if f := os.Getenv("MAGPIE_FAKE_BUN_CUT"); f != "" && !IsPath(spec) && !IsGit(spec) {
+			b, _ := os.ReadFile(f)
+			if n, _ := strconv.Atoi(strings.TrimSpace(string(b))); n > 0 {
+				if err := os.WriteFile(f, []byte(strconv.Itoa(n-1)), 0o644); err != nil {
+					return err
+				}
+				fmt.Println("bun add v1.4.2 (fake)")
+				fmt.Println("Resolving dependencies")
+				fmt.Println("Resolved, downloaded and extracted [6]")
+				fmt.Println("error: ConnectionClosed downloading package manifest " + Name(spec))
+				return errors.New("exit 1")
 			}
 		}
 		// a version npmmirror hasn't copied yet, asked of it, as Bun 1.4.5
@@ -448,12 +465,19 @@ func (r gitRepo) release(v string) {
 
 func newGitRepo(t *testing.T, bare string) gitRepo {
 	t.Helper()
+	return newGitRepoOf(t, bare, "sha1")
+}
+
+// newGitRepoOf is newGitRepo's repository in an object format of git's:
+// sha1, or sha256 (#9159).
+func newGitRepoOf(t *testing.T, bare, format string) gitRepo {
+	t.Helper()
 	r := gitRepo{t: t, work: filepath.Join(t.TempDir(), "work"), bare: bare}
 	if err := os.MkdirAll(r.work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r.git(r.work, "init", "-q", "-b", "main")
-	r.git(filepath.Dir(r.work), "init", "-q", "--bare", "-b", "main", bare)
+	r.git(r.work, "init", "-q", "-b", "main", "--object-format="+format)
+	r.git(filepath.Dir(r.work), "init", "-q", "--bare", "-b", "main", "--object-format="+format, bare)
 	js, err := os.ReadFile("testdata/fake/index.js")
 	if err != nil {
 		t.Fatal(err)

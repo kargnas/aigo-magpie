@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/urlmemo"
 )
 
 // A relay added by hand, with no Balance URL, is asked where relays tell a
@@ -159,7 +161,28 @@ func relayPreset(id string) bool {
 			return d.Kind == KindRelay || d.Kind == KindPartner
 		}
 	}
+	if d := partnerPreset(id); d != nil {
+		return d.Kind == KindPartner
+	}
 	return false
+}
+
+// TakesBalanceQuery is a provider from a relay's or a partner's preset
+// whose balance magpie looks for (the switch for it aside), or that named
+// a Balance URL already from the CLI, so its editor has the Balance URL
+// and field a custom provider's has, under Advanced, to name a query or
+// put right the one found (HuAustin, #9603: CoreCode's could be set from
+// the CLI only). A relay magpie reads some way of its own (OpenRouter,
+// AiHubMix) has none.
+func TakesBalanceQuery(p Provider) bool {
+	if p.Account != nil || p.Preset == "" || !relayPreset(p.Preset) {
+		return false
+	}
+	if strings.TrimSpace(p.BalanceURL) != "" {
+		return true
+	}
+	p.NoBalanceProbe = false
+	return probesBalance(p)
 }
 
 // noProbeHosts are relays whose keys are told their balance some other
@@ -172,7 +195,12 @@ var noProbeHosts = []string{"opencode.ai", "api.cline.bot", "api.synthetic.new"}
 func probeOrigins(p Provider) []string {
 	var out []string
 	for _, raw := range []string{p.Chat, p.Responses, p.Anthropic} {
-		u, err := url.Parse(strings.TrimSpace(raw))
+		// an empty base has no host: not parsed, as minimaxHost
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := urlmemo.Parse(raw)
 		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 			continue
 		}
@@ -280,7 +308,7 @@ func BalanceFound(p Provider) (u, field string, looked bool) {
 	}
 	if u = probedBalanceURL(p); u != "" {
 		p.BalanceURL = u
-		field = balancePathOf(p)
+		field = balanceFieldRead(p, balancePathOf(p))
 	}
 	return u, field, true
 }
@@ -392,6 +420,13 @@ func askProbe(ctx context.Context, p Provider, raw string) (ok bool, code int, r
 	}
 	q := p
 	q.BalanceURL, q.BalancePath = raw, ""
+	if sub2APIKeyLimits(q) {
+		// a sub2api key on a subscription plan tells its plan, whose
+		// windows are its card, with no subscription running too
+		if _, isPlan, _ := readSub2APIPlan(b, time.Now()); isPlan {
+			return true, res.StatusCode, nil
+		}
+	}
 	amount, err := readBalancePath(b, balancePathOf(q))
 	return err == nil && amount != "", res.StatusCode, nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // The MCP hub (#2679): with the Library's switch on, magpie is the one MCP
@@ -62,6 +63,10 @@ type HubTool struct {
 	// Roots: the server writes into the agent's project (magpie-image),
 	// so a call is made with the agent's folders (HubCaller)
 	Roots bool
+	// Client: the server wants the caller's name (_meta["magpie/client"],
+	// without workspace roots): another magpie's MCP router bridge, or a
+	// custom server that opted in with PassClient (#10906)
+	Client bool
 	// Wait is how long a call of it waits for the server: the call
 	// timeout the server has in the Library, 0 for hubCallWait
 	Wait time.Duration
@@ -213,6 +218,9 @@ type HubServer struct {
 	Own string
 	// Off are the tools turned off in the Library, left out of Own's
 	Off []string
+	// Client: the server receives _meta["magpie/client"] (without workspace
+	// roots): another magpie's router bridge or a PassClient server (#10906)
+	Client bool
 	// Wait is how long a call of its tools waits for it, as HubTool's
 	Wait time.Duration
 }
@@ -632,7 +640,10 @@ func hubSecs(d time.Duration) string {
 	return d.String()
 }
 
-const hubBody = 4 << 20
+// hubBody matches the largest built-in server reachable through the hub
+// (artifactsMCPBody for 64 MiB inline publishes, #10471; visionMCPBody for
+// 32 MiB inline images).
+const hubBody = artifactsMCPBody
 
 const errHubOff = "magpie's MCP hub is off, so it runs no server's tools: turn it on in magpie's Library → MCP"
 
@@ -647,7 +658,7 @@ func (s *Server) hubMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get(RouterHeader) != "" {
 		via := routerVia(r)
 		if routerLoop(via) {
-			serveMCP(w, r, "magpie's MCP hub", "magpie", hubBody, func(_ *http.Request, m mcpMessage) (any, map[string]any) {
+			serveMCP(w, r, "magpie's MCP hub", "magpie", 4<<20, func(_ *http.Request, m mcpMessage) (any, map[string]any) {
 				return hubLoopCall(m)
 			})
 			return
@@ -1151,7 +1162,7 @@ func hubToolNamed(ctx context.Context, ts []hubTool, agent, name string) (hubToo
 		if !access.Caller(ctx).MCPAllows(sv.Name, tool) {
 			continue
 		}
-		t := hubTool{HubTool: HubTool{Server: sv.Name, Tool: tool, Wait: sv.Wait}, name: name}
+		t := hubTool{HubTool: HubTool{Server: sv.Name, Tool: tool, Client: sv.Client, Wait: sv.Wait}, name: name}
 		if HubVisitorOf(ctx).Twin(sv) {
 			if slices.Contains(sv.Off, tool) {
 				continue
@@ -1161,6 +1172,7 @@ func hubToolNamed(ctx context.Context, ts []hubTool, agent, name string) (hubToo
 		for _, l := range ts {
 			if l.Server == sv.Name {
 				t.Roots = l.Roots
+				t.Client = t.Client || l.Client
 				break
 			}
 		}
@@ -1182,7 +1194,10 @@ func (s *Server) hubCall(r *http.Request, agent string, t hubTool, args json.Raw
 		c.Session = keyedSession(v.Key, c.Session)
 	}
 	if t.Roots {
-		c.Roots, c.Client = hubRoots(r, meta), hubClient(r)
+		c.Roots = hubRoots(r, meta)
+	}
+	if t.Roots || t.Client {
+		c.Client = hubCallerClient(r, agent, meta)
 	}
 	if !local(r) {
 		c.Base = imageMCPBase(r)
@@ -1213,18 +1228,36 @@ func (s *Server) hubMCPRun(r *http.Request, agent string, t hubTool, args json.R
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage(`{}`)
 	}
-	// for an agent that answers a server's questions, the wait is held
-	// while one is asked of its user (hub_ask.go); for any other, it is
-	// the call's deadline, as the server is told
-	ctx, cancel := context.WithTimeout(r.Context(), hubWait(t.Wait))
+	// for an agent that answers a server's questions (hub_ask.go) or asks
+	// for progress (hub_notes.go), the wait is held while the user is asked
+	// and reset on notifications/progress up to hubProgressCap; for any
+	// other, it is the call's fixed deadline, as the server is told
+	note, progress := HubNoteOf(r.Context())
+	answers := hubAnswers(r, agent)
+	callWait := hubWait(t.Wait)
+	var ctx context.Context
+	var cancel context.CancelFunc
 	var wait *hubWaitTimer
-	if hubAnswers(r, agent) {
-		cancel()
+	if answers || progress {
 		ctx, cancel = context.WithCancel(r.Context())
-		wait = newHubWaitTimer(hubWait(t.Wait), cancel)
+		var capWait time.Duration
+		if progress {
+			capWait = max(callWait, hubProgressCap)
+		}
+		wait = newHubWaitTimer(callWait, capWait, cancel)
 		defer wait.stop()
+	} else {
+		ctx, cancel = context.WithTimeout(r.Context(), callWait)
 	}
 	defer cancel()
+	if progress {
+		ctx = WithHubNote(ctx, func(method string, params json.RawMessage) {
+			if method == "notifications/progress" {
+				wait.pulse()
+			}
+			note(method, params)
+		}, true)
+	}
 	if t.Own != "" {
 		// the gateway's own route, as a call at its own address
 		return s.hubOwnRun(r.WithContext(ctx), t, args)
@@ -1265,7 +1298,10 @@ type hubCallMeta struct {
 	// Session is the caller's session as another magpie's router passed
 	// it on (HubSessionMeta)
 	Session string `json:"magpie/session"`
-	Turn    struct {
+	// Client is the upstream caller's name as another magpie's router passed
+	// it on (HubClientMeta, #10906)
+	Client string `json:"magpie/client"`
+	Turn   struct {
 		Workspaces map[string]json.RawMessage `json:"workspaces"`
 	} `json:"x-codex-turn-metadata"`
 }
@@ -1365,9 +1401,51 @@ func fileURI(dir string) string {
 }
 
 // hubClient is the product a request's User-Agent starts with
-// (claude-code/2.1.314, codex-mcp-client/0.165.0).
-func hubClient(r *http.Request) string {
-	c, _, _ := strings.Cut(strings.TrimSpace(r.Header.Get("User-Agent")), " ")
+// (claude-code/2.1.314, codex-mcp-client/0.165.0). One that names no
+// product of its own, only an HTTP library or runtime (Pi's and
+// OpenCode's MCP clients fetch as node or Bun), a browser or Electron
+// (PI-Desktop), or nothing, is the agent the router's address is for
+// (HubMCPPath<agent>, the entry magpie wrote into that agent's config),
+// when it is for one: else Magpie Artifacts and Memory keep nobody, and a
+// comment on a page Pi published went to Claude Code (czr on Discord).
+// hubCallerClient resolves the caller's name for HubCaller.Client: when the
+// call arrived from another magpie's router (FromRouter), preserve the
+// upstream client name it forwarded in _meta["magpie/client"] (#10906) so
+// downstream servers behind a hub bridge see the original agent instead of
+// only the local router; otherwise derive it from r and agent via hubClient.
+func hubCallerClient(r *http.Request, agent string, meta hubCallMeta) string {
+	if FromRouter(r.Context()) {
+		if v := boundedClient(meta.Client); v != "" {
+			return v
+		}
+	}
+	return hubClient(r, agent)
+}
+
+// boundedClient keeps a forwarded _meta["magpie/client"] value printable,
+// single-line and bounded to 128 bytes.
+func boundedClient(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if len(v) > 128 {
+		v = v[:128]
+	}
+	if strings.IndexFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return ""
+	}
+	return v
+}
+
+func hubClient(r *http.Request, agent string) string {
+	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
+	c, _, _ := strings.Cut(ua, " ")
+	if id := HubAgentOf(agent); id != "" {
+		if a := usage.AgentOf(ua); a == "other" || usage.IsLibrary(a) {
+			return id
+		}
+	}
 	return c
 }
 

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
@@ -15,6 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/groupshare"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -140,6 +140,13 @@ type groupJSON struct {
 	Shared []string `json:"shared"`
 	// Picked: the member a manual group sends every request to
 	Picked string `json:"picked,omitempty"`
+	// Windows: the context windows of the models requests to it reach,
+	// smallest first, as the gateway counts them (provider.MemberWindows):
+	// none switched off in it, nor a model or provider turned off. Its
+	// editor reads them for a group that is a member of another, whose
+	// smallest is that of every model reached through it (GokoShiki on
+	// Discord)
+	Windows []int `json:"windows,omitempty"`
 	// Patterns: its patterns, each with how many models it matches now
 	// (#766), so one that matches nothing is said on its card
 	Patterns []provider.PatternHit `json:"patterns"`
@@ -147,7 +154,8 @@ type groupJSON struct {
 	// and by a group's classifier, never by an agent
 	Decides bool `json:"decides,omitempty"`
 	// Ref: the id agents pick it by (provider.Group.Ref): auto/<model> for
-	// a group magpie found, group/<id> for any other
+	// a group magpie found, group/<listed> for one the user listed by a
+	// name of their own (ListedAs), group/<id> for any other
 	Ref string `json:"ref"`
 	// ClassifierFailed: its classifier couldn't say the last time this
 	// group asked it, and why (gateway.GroupClassifierFailure), which its
@@ -165,6 +173,10 @@ type groupJSON struct {
 	// last 7 days (gateway.GroupMoves), which its card says beside what
 	// routing saved
 	Moves *gateway.Moves `json:"moves,omitempty"`
+	// Refind: a group magpie found that the user changed, which magpie
+	// still finds, so its menu can give it back to magpie
+	// (provider.RefindGroup)
+	Refind bool `json:"refind,omitempty"`
 }
 
 type classifierFailedJSON struct {
@@ -226,6 +238,11 @@ type memberJSON struct {
 	// chat (provider.MakesOnly): "image" or "video". A chat sent to the
 	// group never reaches it, which the Routing page says on its row.
 	Makes string `json:"makes,omitempty"`
+	// Decides is true when this member is a decision model (System One /
+	// Decisions API), kept on memberInfo so a member whose provider is
+	// switched off or whose model is unexposed is still recognised as a
+	// decider by the Routing page's editor (#10483).
+	Decides bool `json:"decides,omitempty"`
 	// Of is the model's id without the effort the member is fixed at, and
 	// Effort that effort ("provider/model:low"); "" for one without
 	Of     string `json:"of,omitempty"`
@@ -274,6 +291,10 @@ type memberJSON struct {
 	// own `images` decides then). Named apart from the Gateway page's
 	// `imageSet`, which means the user answered for the model themselves
 	ImagesUnknown bool `json:"imagesUnknown,omitempty"`
+	// Inputs: video and audio, when its source lists them (mediaInputs of
+	// provider.Entry.Inputs; a group in the group's, any one of its
+	// models'), which the editor's chips say beside its images
+	Inputs []string `json:"inputs,omitempty"`
 	// Free: Free first and Cheapest first count it as costing nothing
 	// (provider.FreeModel): its provider is the user's Free for me, or its
 	// vendor serves it free. The Routing page tags it (jiabubu on Discord)
@@ -312,6 +333,8 @@ type modelRef struct {
 	// sent only when true
 	Images        bool `json:"images,omitempty"`
 	ImagesUnknown bool `json:"imagesUnknown,omitempty"`
+	// Inputs: video and audio, when its source lists them (mediaInputs)
+	Inputs []string `json:"inputs,omitempty"`
 	// Sub: a subscription account serves it (Provider.Account), so a
 	// group's classifier set to it asks that subscription at every turn,
 	// which the Routing page says (#1839)
@@ -348,7 +371,7 @@ func shownRefs(s settings.Settings, rs []modelRef) {
 
 // servedRef is a served model as the Routing page lists it
 func servedRef(e provider.Entry, s settings.Settings) modelRef {
-	return modelRef{Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(s, e.Model), ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
+	return modelRef{Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(s, e.Model), ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Inputs: mediaInputs(e.Inputs), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
 }
 
 type poolJSON struct {
@@ -445,12 +468,18 @@ func groupAccounts(gs []provider.Group) map[string][]keyModelJSON {
 		if len(refs) < 2 && !named[strings.ToLower(p.ID)] {
 			continue
 		}
-		name := cmp.Or(p.Name, p.ID)
 		for _, a := range refs {
-			out[p.ID] = append(out[p.ID], keyModelJSON{ID: p.ID + "/" + a.ID, Name: a.Shown(p), Provider: p.ID, ProviderName: name, Account: !a.Key, Key: a.Key, Plan: a.Plan})
+			out[p.ID] = append(out[p.ID], groupAccount(p, a))
 		}
 	}
 	return out
+}
+
+// groupAccount is p's account or key a as groupAccounts lists it: its
+// User as its plan card names it, which the Routing page ties the card to
+// it by (abcd___1 on Discord)
+func groupAccount(p provider.Provider, a provider.AccountRef) keyModelJSON {
+	return keyModelJSON{ID: p.ID + "/" + a.ID, Name: a.Shown(p), Provider: p.ID, ProviderName: cmp.Or(p.Name, p.ID), Account: !a.Key, Key: a.Key, Plan: a.Plan, User: a.User}
 }
 
 func groupsState() groupsJSON {
@@ -491,6 +520,24 @@ func groupsState() groupsJSON {
 		}
 		return testWhy(p)
 	}
+	// whether a member's model is free, read from its provider's list built
+	// once for every member of that provider (FreeModels): FreeModel built
+	// the whole list again for each, 15.6 MB of the 21.3 MB a load of the
+	// Routing page allocated with 20 groups of 49 members
+	type freeKey struct {
+		id   string
+		acct *provider.Account
+	}
+	frees := map[freeKey]func(string) bool{}
+	freeOf := func(p provider.Provider, model string) bool {
+		k := freeKey{p.ID, p.Account}
+		f := frees[k]
+		if f == nil {
+			f = p.FreeModels()
+			frees[k] = f
+		}
+		return f(model)
+	}
 	// the models the groups name: a drawing model one names is listed
 	// whatever its editor hides
 	named, all := map[string]bool{}, provider.Groups()
@@ -508,7 +555,7 @@ func groupsState() groupsJSON {
 	served := provider.Served()
 	chat := map[string]bool{}
 	set := settings.Shared() // the prices the user set, for each model's free tag
-	ultra := sync.OnceValue(provider.UltraModels)
+	ultra := lazy.Value(provider.UltraModels)
 	for _, e := range served {
 		if e.Group == "" {
 			chat[e.ID] = true
@@ -527,14 +574,19 @@ func groupsState() groupsJSON {
 	// Drawers less those unticked in its editor, but one a group names
 	// already, so its card still reads it. draws: every one, an unticked
 	// one included, which draws all the same
-	draws := map[string]provider.Provider{}
-	for _, p := range provider.All() {
+	// draws holds each provider by address: held by value, a provider was
+	// copied to the heap for each of its image models, 5 MB of what 16 GUI
+	// polls allocated in a sandbox
+	draws := map[string]*provider.Provider{}
+	ps := provider.All()
+	for i := range ps {
+		p := ps[i]
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
 		for _, m := range gateway.Drawers(p) {
 			ref := p.ID + "/" + m.ID
-			draws[ref] = p
+			draws[ref] = &ps[i]
 			if chat[ref] || p.DrawerHidden(m.ID) && !named[ref] {
 				continue
 			}
@@ -547,8 +599,9 @@ func groupsState() groupsJSON {
 	// every provider's models read once for the groups, not once a group
 	// (#1762)
 	find := provider.GroupFinder()
+	refind := provider.FoundChanged()
 	for _, g := range all {
-		gj := groupJSON{Group: g, Info: []memberJSON{}, Holds: []string{}, Offers: []string{}, Shared: []string{}, Patterns: []provider.PatternHit{}}
+		gj := groupJSON{Group: g, Info: []memberJSON{}, Holds: []string{}, Offers: []string{}, Shared: []string{}, Patterns: []provider.PatternHit{}, Refind: refind[g.ID]}
 		if gj.Members == nil {
 			// a group of patterns that match nothing now — a plugin's
 			// models not listed — has none, said as [] rather than null,
@@ -579,6 +632,7 @@ func groupsState() groupsJSON {
 			}
 		}
 		if _, ms, ok := find(provider.GroupPrefix + g.ID); ok {
+			gj.Windows = provider.MemberWindows(ms)
 			for _, m := range ms {
 				for _, v := range m.Groups() {
 					if !slices.Contains(gj.Holds, v) {
@@ -587,7 +641,7 @@ func groupsState() groupsJSON {
 				}
 			}
 		}
-		ultraModels := sync.OnceValue(provider.UltraModels)
+		ultraModels := lazy.Value(provider.UltraModels)
 		for _, id := range g.Members {
 			m := memberJSON{ID: id}
 			if gid, ok := strings.CutPrefix(id, provider.GroupPrefix); ok {
@@ -597,12 +651,24 @@ func groupsState() groupsJSON {
 					if e.Group == gid {
 						_, ms, _ := find(id)
 						m.Ready, m.Name, m.Icon, m.On = true, e.Name, e.Provider.Icon, len(ms)
-						m.Context, m.Images, m.ImagesUnknown = e.Context, seesImages(e), imagesUnknown(e)
+						m.Context, m.Images, m.ImagesUnknown, m.Inputs = e.Context, seesImages(e), imagesUnknown(e), mediaInputs(e.Inputs)
 						// the levels it offers agents: those every model in
 						// it has, not one of them its own
 						m.Efforts = e.Efforts
 						gj.Ready = gj.Ready || !g.IsOff(id)
 						break
+					}
+				}
+				// a group magpie found stays linked to its model when it
+				// finds the model under other ids since (a release told
+				// apart, a provider gone): those count here too
+				if strings.HasPrefix(gid, "auto-") {
+					if lg, on, ok := provider.LinkedGroup(gid); ok && on > 0 && (!m.Ready || on > m.On) {
+						if !m.Ready {
+							m.Ready, m.Name = true, lg.Name
+							gj.Ready = gj.Ready || !g.IsOff(id)
+						}
+						m.On = on
 					}
 				}
 				if m.Name == "" {
@@ -630,13 +696,13 @@ func groupsState() groupsJSON {
 				m.Fast = m.CanFast && g.IsFast(id)
 				m.UltraOK = m.CanFast && provider.UltraOn(p, model, ultraModels())
 				m.Ultra = m.Fast && m.UltraOK && g.IsUltra(id)
-				m.Free = p.FreeModel(model)
+				m.Free = freeOf(p, model)
 				m.Billing = p.BillingKind()
 				m.ModelTest = testWhyOf(p, model)
 				var outputs []string // nil: no chat entry of p's (MakesOnly)
 				for _, e := range served {
 					if e.Group == "" && e.Provider.ID == p.ID && e.Model == model {
-						m.Context, m.Images, m.ImagesUnknown = e.Context, seesImages(e), imagesUnknown(e)
+						m.Context, m.Images, m.ImagesUnknown, m.Inputs = e.Context, seesImages(e), imagesUnknown(e), mediaInputs(e.Inputs)
 						m.Efforts = e.Efforts
 						if outputs = e.Outputs; outputs == nil {
 							outputs = []string{}
@@ -645,8 +711,10 @@ func groupsState() groupsJSON {
 					}
 				}
 				m.Makes = provider.MakesOnly(p, model, outputs)
+				m.Decides = effort == "" && p.DecidesModel(model) && (gj.Decides || !p.ChatsToo(model))
 				gj.Ready = gj.Ready || !g.IsOff(id)
-			} else if p, ok := draws[of]; ok && effort == "" {
+			} else if drawn, ok := draws[of]; ok && effort == "" {
+				p := *drawn
 				// an image model its provider's picks leave out: the group
 				// draws on it (gateway.drawingMembers)
 				_, who := onOf(p)
@@ -657,10 +725,13 @@ func groupsState() groupsJSON {
 				m.Makes = cmp.Or(provider.MakesOnly(p, model, nil), provider.KindImage)
 				gj.Ready = gj.Ready || !g.IsOff(id)
 			} else if pid, model, ok := strings.Cut(of, "/"); ok {
-				if p, err := provider.Find(pid); err == nil && !p.On() {
-					m.ProviderOff, m.Provider, m.Name, m.Icon, m.Model = true, p.ID, p.Name, p.Icon, model
-					m.OffWhy, m.KeptTo = offWhy(*p)
-					m.ModelTest = testWhyOf(*p, model)
+				if p, err := provider.Find(pid); err == nil {
+					m.Decides = effort == "" && p.DecidesModel(model) && (gj.Decides || !p.ChatsToo(model))
+					if !p.On() {
+						m.ProviderOff, m.Provider, m.Name, m.Icon, m.Model = true, p.ID, p.Name, p.Icon, model
+						m.OffWhy, m.KeptTo = offWhy(*p)
+						m.ModelTest = testWhyOf(*p, model)
+					}
 				}
 			}
 			gj.Info = append(gj.Info, m)
@@ -701,7 +772,9 @@ func groupsState() groupsJSON {
 		}
 		pools := keyPools(p)
 		for _, kp := range pools {
-			if len(kp.Who) > 1 {
+			// Keys made for different protocols are separate pools, so a
+			// provider with two enabled keys can have one key in each pool
+			if len(kp.Who) > 1 || len(pools) > 1 {
 				kp.Provider, kp.Name, kp.Icon, kp.Kind, kp.Routing, kp.Affinity, kp.Sink = p.ID, p.Name, p.Icon, "key", p.Routing, p.Affinity, p.Sink
 				if len(pools) == 1 {
 					kp.Protocol = ""
@@ -718,6 +791,8 @@ func groupRoutes(mux *http.ServeMux) {
 	groupTokensRoutes(mux)
 	groupDraftRoute(mux)
 	groupReplayRoute(mux)
+	groupPlanRoute(mux)
+	groupPatternsRoute(mux)
 	mux.HandleFunc("GET /api/groups", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, groupsState())
 	})
@@ -725,7 +800,7 @@ func groupRoutes(mux *http.ServeMux) {
 		var body struct {
 			provider.Group
 			From string `json:"from"` // the id the group had: another is a rename
-			On   bool   `json:"on"`   // found: magpie finds groups on its own; ofone: of one provider too
+			On   bool   `json:"on"`   // found: magpie finds groups on its own; ofone: of one provider too; pin: held at the top
 			// skip: the providers kept out of found groups
 			// (provider.SetAutoGroupSkip)
 			Skip []string `json:"skip"`
@@ -785,8 +860,10 @@ func groupRoutes(mux *http.ServeMux) {
 			moved, err = agent.Reseat(func() error { return provider.SetAutoGroupSkip(body.Skip) })
 		case "save":
 			to := strings.ToLower(strings.TrimSpace(in.ID))
+			// the agents on it follow a change to the id it is listed by
+			// (agent.SaveGroup), as they do a new id
 			if body.From == "" || body.From == to {
-				err = provider.SaveGroup(in)
+				_, err = agent.SaveGroup(in)
 				break
 			}
 			if to == "" || to != provider.GroupSlug(to) {
@@ -794,7 +871,7 @@ func groupRoutes(mux *http.ServeMux) {
 				break
 			}
 			in.ID = body.From
-			if err = provider.SaveGroup(in); err == nil {
+			if _, err = agent.SaveGroup(in); err == nil {
 				// the agents on group/<from> move to group/<to>
 				_, err = agent.RenameGroup(body.From, to)
 			}
@@ -808,6 +885,10 @@ func groupRoutes(mux *http.ServeMux) {
 			}
 		case "show":
 			err = provider.ShowGroup(in.ID)
+		case "refind":
+			// a found group the user changed, magpie's again: the one it
+			// finds now, their version kept in its history
+			err = provider.RefindGroup(in.ID)
 		case "copy":
 			// a group as it is, under name (provider.CopyGroup)
 			_, err = provider.CopyGroup(in.ID, in.Name)
@@ -819,6 +900,11 @@ func groupRoutes(mux *http.ServeMux) {
 		case "switch":
 			// a group of the user's on or off, kept as it is (PAMI on Discord)
 			err = provider.SwitchGroup(in.ID, body.On)
+		case "pin":
+			// a group of the user's held at the top of the page's list,
+			// which is all it changes (the order agents and fallbacks
+			// see is arrange's)
+			err = provider.PinGroup(in.ID, body.On)
 		case "arrange":
 			err = provider.SetGroupOrder(body.Order)
 		case "defaults":
@@ -826,12 +912,18 @@ func groupRoutes(mux *http.ServeMux) {
 			// (jiezhengj on Discord: set once, not in each group)
 			err = settings.SetGroupDefaults(in.Sink, in.FirstToken, in.Patience)
 		case "restore":
-			// the group as a version of its history was, saved as a new one
-			err = provider.RestoreGroup(in.ID, body.Version)
+			// the group as a version of its history was, saved as a new one;
+			// one listed by another name moves the agents on it there
+			_, err = agent.RestoreGroup(in.ID, body.Version)
 		case "pick":
 			// a Manual group's member every request goes to, and nothing
 			// else of it (#2489: the tray panel switches it)
 			err = provider.PickGroup(in.ID, in.Pick)
+		case "first":
+			// the account a click on the Routing page put ahead of the
+			// group's own order, "" to let that order go first again
+			// (xiaoyumuxi on Discord), and nothing else of it
+			err = provider.FirstInGroup(in.ID, in.First)
 		default:
 			http.NotFound(rw, r)
 			return

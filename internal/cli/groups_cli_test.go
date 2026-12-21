@@ -149,6 +149,19 @@ func TestApplyGroupPairs(t *testing.T) {
 	if err := applyGroupPairs(&g, []string{"compact=lots"}, resolve, false); err == nil {
 		t.Error("compact=lots was accepted")
 	}
+	// output=: the reply limit agents are told for the group (辰林鸭 on
+	// Discord); empty is its members' again
+	for _, c := range []struct {
+		v    string
+		want int
+	}{{"64k", 64000}, {"128000", 128000}, {"members", 0}, {"", 0}} {
+		if err := applyGroupPairs(&g, []string{"output=" + c.v}, resolve, false); err != nil || g.Output != c.want {
+			t.Errorf("output=%s: %d %v", c.v, g.Output, err)
+		}
+	}
+	if err := applyGroupPairs(&g, []string{"output=lots"}, resolve, false); err == nil {
+		t.Error("output=lots was accepted")
+	}
 	// listed=no: its models offered through the group alone (#1783)
 	if err := applyGroupPairs(&g, []string{"listed=no"}, resolve, false); err != nil || !g.Unlists {
 		t.Fatalf("listed=no: %v %v", g.Unlists, err)
@@ -260,6 +273,16 @@ func TestGroupAddSetRemove(t *testing.T) {
 	}
 	if g, err := restoreGroup("auto-m"); err != nil || g.Hidden {
 		t.Fatalf("restore: %+v %v", g, err)
+	}
+	// changed, restore gives it back to magpie (chen on Discord)
+	if _, err := setGroup("auto-m", []string{"routing=rotate"}); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := restoreGroup("auto-m"); err != nil || !g.Auto || g.Routing == "rotate" {
+		t.Fatalf("restore of a changed found group: %+v %v", g, err)
+	}
+	if _, err := restoreGroup("auto-m"); err == nil {
+		t.Fatal("restored a group that is magpie's already")
 	}
 
 	if _, err := addGroup("Second", []string{"models=a/only-a"}); err != nil {

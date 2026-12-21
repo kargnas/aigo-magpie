@@ -160,7 +160,7 @@
         });
       };
 
-      addr.after(btn);
+      (opts.after || addr).after(btn);
     });
   };
 

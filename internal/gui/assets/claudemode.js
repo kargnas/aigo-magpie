@@ -44,7 +44,7 @@ function ccTip(anchor, tui) {
   document.body.append(tip);
   const a = anchor.getBoundingClientRect(), b = tip.getBoundingClientRect();
   tip.style.left = Math.max(8, Math.min(a.left, innerWidth - b.width - 8)) + "px";
-  tip.style.top = (a.bottom + 8 + b.height < innerHeight - 8 ? a.bottom + 8 : Math.max(8, a.top - b.height - 8)) + "px";
+  tip.style.top = (a.bottom + 8 + b.height < innerHeight - 8 ? a.bottom + 8 : Math.max(popTop(8), a.top - b.height - 8)) + "px";
 }
 function ccTipOff() {
   ccTipEl?.remove();
@@ -71,6 +71,7 @@ window.claudeModeDraw = function (box, m) {
     if (box.isConnected) window.claudeModeDraw(box, claudeMode);
   });
   pick.classList.add("cc-pick");
+  pick.dataset.ownTip = ""; // ccTip: no browser tooltip, or editor card, beside it
   pick.classList.toggle("tui", m.tui);
   // Chromium has no onfocusin property: the events are listened for
   pick.onmouseenter = () => ccTip(pick, on);

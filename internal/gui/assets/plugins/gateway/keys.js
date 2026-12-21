@@ -10,6 +10,12 @@ let gatewayAccountNames = {};
 // (LeiWang_2000 on X), for the badges' words
 let gatewayAccountGroups = [];
 let gatewayKeysRead = 0;
+// gatewayUsageHidden: the header's Hide usage was clicked, so the keys'
+// usage lines (today, this month, in all) are left off and the list reads
+// clean (chen on Discord). Kept in settings.json (gateway-key-usage), so
+// it holds over restarts, updates and a Docker image pulled again, and in
+// every browser; the list's read says it.
+let gatewayUsageHidden = false;
 // gatewayKeysErr is why the list couldn't be read, said in its place until
 // a read works: a redraw of the page (the providers' poll) keeps it
 let gatewayKeysErr = "";
@@ -65,7 +71,9 @@ async function loadGatewayKeys() {
     // A fresh list also refreshes a selected credential, which may have rotated.
     connectSecret = null;
     gatewayKeys = out.keys || [];
+    gatewayAccountNames = out.accountNames || gatewayAccountNames;
     gatewayAccountGroups = out.accountGroups || gatewayAccountGroups;
+    gatewayUsageHidden = !!out.usageHidden;
     gatewayKeysErr = "";
     renderGatewayKeys();
     if (view === "gateway" && providers) selectConnectKey(connectKeyID);
@@ -93,11 +101,21 @@ async function refreshGatewayKeys() {
   try { out = await api("caller-keys"); } catch { return; }
   if (read !== gatewayKeysRead || gatewayKeysBusy) return;
   const keys = out.keys || [];
-  if (JSON.stringify(keys) === JSON.stringify(gatewayKeys)) return;
+  const names = out.accountNames || gatewayAccountNames;
+  const groups = out.accountGroups || gatewayAccountGroups;
+  const hidden = !!out.usageHidden;
+  if (
+    JSON.stringify(keys) === JSON.stringify(gatewayKeys) &&
+    JSON.stringify(names) === JSON.stringify(gatewayAccountNames) &&
+    JSON.stringify(groups) === JSON.stringify(gatewayAccountGroups) &&
+    hidden === gatewayUsageHidden
+  ) return;
+  if (gatewayKeyDraft !== null || gatewayLimit !== null || $("#gatewayKeys .rename-in")) return;
   gatewayKeys = keys;
-  gatewayAccountNames = out.accountNames || gatewayAccountNames;
-  gatewayAccountGroups = out.accountGroups || gatewayAccountGroups;
-  if (gatewayKeyDraft === null && gatewayLimit === null && !$("#gatewayKeys .rename-in")) renderGatewayKeys();
+  gatewayAccountNames = names;
+  gatewayAccountGroups = groups;
+  gatewayUsageHidden = hidden;
+  renderGatewayKeys();
 }
 // the timer: only while the Gateway page is in sight, as a look with
 // nothing to do wakes the web content process all the same (#3185), and
@@ -220,6 +238,7 @@ function renderGatewayKeys() {
   box.replaceChildren();
   $("#addGatewayKey").onclick = () => { gatewayKeyDraft = ""; renderGatewayKeys(); };
   $("#accountGroups").onclick = () => gatewayAccountGroupsEditor();
+  gatewayUsageButton();
   // keys: a badge left unset folds away until the row is pointed at, as
   // on a provider's keys, so nothing invisible holds a place in the row
   const list = el("div", "accts gw-keys");
@@ -239,8 +258,8 @@ function renderGatewayKeys() {
     tick.onclick = () => gatewayKeyAction(k.off ? "on-key" : "off-key", { key: k.id });
     // the copy sits by the key it copies (the owner: stranded among the
     // badges it read as nobody's); Rotate and Remove wait in the row's menu
-    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
-    const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : [...keyUsed(k).map((u) => gatewayLimitLine(k, u)), ...gatewaySpendLine(k)];
+    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), ...(k.library && gatewayKeyCanAdmin(k) ? [gatewayLibraryTag(k)] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
+    const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : [...keyUsed(k).map((u) => gatewayLimitLine(k, u)), ...(gatewayUsageHidden ? [] : gatewaySpendLine(k))];
     if (under.length) row.classList.add("with-limit"), row.append(...under);
     list.append(row);
   }
@@ -250,6 +269,24 @@ function renderGatewayKeys() {
   gatewayKeysArrange(list, rows);
   const page = gatewayKeyPage();
   if (page) box.append(page);
+}
+
+// gatewayUsageButton: Hide usage, or Show usage while hidden, beside
+// Account groups; there only while a key has a usage line to hide. Its
+// English is kept in data-en, so a change of language words it right.
+function gatewayUsageButton() {
+  const b = $("#gatewayKeysUsage");
+  b.dataset.en = gatewayUsageHidden ? "Show usage" : "Hide usage";
+  b.textContent = t(b.dataset.en);
+  b.hidden = !gatewayKeys?.some((k) => k.spend?.total?.calls);
+  b.onclick = async () => {
+    const was = gatewayUsageHidden;
+    gatewayUsageHidden = !was;
+    renderGatewayKeys();
+    try { gatewayUsageHidden = !!(await api("settings/gateway-key-usage", { hidden: !was })).usageHidden; }
+    catch (e) { gatewayUsageHidden = was; status(t(e.message), "err"); }
+    renderGatewayKeys();
+  };
 }
 
 // gatewayKeysArrange: the keys are listed in the order the user puts them
@@ -358,10 +395,16 @@ function gatewayKeyMore(k) {
       // shows only once it is
       ...(k.browser || k.readOnly ? [] : [{ name: "Sessions at once", icon: SESSIONS_GLYPH, run: () => gatewaySessionsPick(k, more) }]),
       { name: "Rotate key", icon: ROTATE_GLYPH, run: () => askGatewayKey(k, true) },
-      // the management API (#6307, ljayic on X) and Magpie Memory from
-      // other computers (Niapyaya on X), seldom set, so under Advanced;
-      // only a key the user made can hold them (access's adminOf, memoryOf)
-      ...(gatewayKeyCanAdmin(k) ? [{ name: "Advanced", icon: ADVANCED_GLYPH, run: () => gatewayAdvanced(k, more) }] : []),
+      // the management API (#6307, ljayic on X), Magpie Memory from
+      // other computers (Niapyaya on X) and the kinds of model the key's
+      // /v1/models lists (hanzai on Discord), seldom set, so under
+      // Advanced; only a key the user made can hold the first two
+      // (access's adminOf, memoryOf). The sharing key is the one this
+      // computer's own agents are given, whose chat pickers offer every
+      // model listed, so it lists chat models alone; its Advanced shows
+      // Magpie Memory off, with why, as that is where it is looked for
+      // (Kautism on Discord found it on one key only, and no reason)
+      ...(gatewayKeyCanList(k) || k.lan ? [{ name: "Advanced", icon: ADVANCED_GLYPH, run: () => gatewayAdvanced(k, more) }] : []),
       { name: "Remove", icon: REMOVE_GLYPH, sep: true, run: () => askGatewayKey(k, false) },
     ]);
   };
@@ -375,12 +418,45 @@ const ADVANCED_GLYPH = "M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6M10 3v3M6 10v
 function gatewayKeyCanAdmin(k) {
   return !k.lan && !k.browser && !k.readOnly && !k.issuer && !k.expires;
 }
-// gatewayAdvanced is a key's seldom-set grants, each its own pick
+// gatewayAdvanced is a key's seldom-set grants, each its own pick. Magpie
+// Memory is shown off, with why, on a key that can't hold it but uses
+// models: the sharing key, an issued or expiring one
 function gatewayAdvanced(k, anchor) {
   openRowMenu(anchor, [
-    { name: "Management API", icon: ADVANCED_GLYPH, run: () => gatewayAdminPick(k, anchor) },
-    { name: "Magpie Memory", icon: MEMORY_GLYPH, run: () => gatewayMemoryPick(k, anchor) },
+    ...(!gatewayKeyCanList(k) ? [] : [{ name: "Models listed", icon: LIST_GLYPH, run: () => gatewayKindsPick(k, anchor) }]),
+    ...(gatewayKeyCanAdmin(k) ? [{ name: "Management API", icon: ADVANCED_GLYPH, run: () => gatewayAdminPick(k, anchor) }] : []),
+    ...(gatewayKeyCanAdmin(k) ? [{ name: "Library API", icon: LIBRARY_GLYPH, run: () => gatewayLibraryPick(k, anchor) }] : []),
+    { name: "Magpie Memory", icon: MEMORY_GLYPH, run: () => gatewayMemoryPick(k, anchor), off: !gatewayKeyCanAdmin(k), why: gatewayMemoryWhyNot(k) },
   ]);
+}
+// gatewayMemoryWhyNot is why k can't use Magpie Memory from other
+// computers, as access's memory-key refuses it, "" when it can
+function gatewayMemoryWhyNot(k) {
+  if (gatewayKeyCanAdmin(k)) return "";
+  return t(k.lan ? "The sharing key is given to agents, so it can't use memory from other computers: add a key for that" : "An issued or expiring key can't use memory from other computers: add a key of your own for that");
+}
+// gatewayKeyCanList: a key whose /v1/models may list more than chat
+// models: one that uses models, not the sharing key (gatewayKindsPick).
+// Every key gatewayKeyCanAdmin passes passes it too.
+function gatewayKeyCanList(k) {
+  return !k.lan && !k.browser && !k.readOnly;
+}
+const LIST_GLYPH = "M3 4.5h10M3 8h10M3 11.5h6";
+// gatewayKindsPick sets which models the key's /v1/models lists: chat
+// models alone, as for every client, or its image, video, embedding and
+// rerank models too, as for Cherry Studio, for an app that tells them
+// apart and can't ask for them with ?kind= (hanzai on Discord). Only
+// models the key may use are listed either way.
+function gatewayKindsPick(k, anchor) {
+  const opts = [
+    { v: "", name: "Chat models" },
+    { v: "all", name: "Image and video models too" },
+  ];
+  openProtoMenu(anchor, opts, k.kinds ? "all" : "", async (v) => {
+    if (v === (k.kinds ? "all" : "")) return;
+    const out = await gatewayKeyAction("kinds-key", { key: k.id, kinds: v === "all" });
+    if (out) status(t(v ? "{name} lists image and video models too" : "{name} lists chat models", { name: k.name }), "ok");
+  }, "Models listed", "sess-menu");
 }
 const MEMORY_GLYPH = "M3 3.5h10v9H3zM5.5 6h5M5.5 8h5M5.5 10h3";
 // gatewayMemoryPick sets whether the key's agents on other computers may
@@ -401,7 +477,7 @@ function gatewayMemoryPick(k, anchor) {
 // row, always: what it saves goes into every agent's instructions here
 function gatewayMemoryTag() {
   const tag = el("span", "amodels key-readonly key-memory set", t("Memory from any computer"));
-  tag.title = t("This key's agents on other computers can read and save Magpie Memory while magpie is shared");
+  tag.title = t("This key's agents on other computers can read and save Magpie Memory, and are given the Library's skills, while magpie is shared");
   return tag;
 }
 // gatewayAdminPick sets how the key may use the management API
@@ -417,6 +493,29 @@ async function gatewayAdminPick(k, anchor) {
     const out = await gatewayKeyAction("admin-key", { key: k.id, admin: v });
     if (out) status(t(v === "any" ? "{name} can manage magpie from any computer" : v ? "{name} can manage magpie from this computer" : "{name} can't manage magpie", { name: k.name }), "ok");
   }, "Management API", "sess-menu");
+}
+const LIBRARY_GLYPH = "M3 3h3v10H3zM7 3h3v10H7zM11 4.2l2-.5 2 8.3-2 .5z";
+// gatewayLibraryPick sets how the key may write the Library's instructions
+// and skills through the management API's /library/ routes, and nothing
+// else there (new_niu_ma on X): not at all, from this computer, or from any
+function gatewayLibraryPick(k, anchor) {
+  const opts = [
+    { v: "", name: "Off" },
+    { v: "local", name: "From this computer" },
+    { v: "any", name: "From any computer" },
+  ];
+  openProtoMenu(anchor, opts, k.library || "", async (v) => {
+    if (v === (k.library || "")) return;
+    const out = await gatewayKeyAction("library-key", { key: k.id, library: v });
+    if (out) status(t(v === "any" ? "{name} can write the Library's instructions and skills from any computer" : v ? "{name} can write the Library's instructions and skills from this computer" : "{name} can't write the Library", { name: k.name }), "ok");
+  }, "Library API", "sess-menu");
+}
+// a key that can write the Library says so in its row, always: what it
+// writes goes into every agent's instructions and skills here
+function gatewayLibraryTag(k) {
+  const tag = el("span", "amodels key-readonly key-library set", t("Writes the Library"));
+  tag.title = t(k.library === "any" ? "This key can change the Library's instructions and skills through the management API, from any computer" : "This key can change the Library's instructions and skills through the management API, from this computer");
+  return tag;
 }
 // a key that can manage magpie says so in its row, always
 function gatewayAdminTag(k) {
@@ -449,11 +548,24 @@ function gatewayBrowserTag() {
 // gatewayAliasesAsk edits the names a key gives its models: a row each, the
 // name typed and the model picked in the model picker. /v1/models lists the
 // name in the model's place and a request by it goes to the model.
+// The picker offers the models the key may use, and each model picked for
+// the key one by one has a row already, its name left to type (hanzai on
+// Discord: the key's models were picked a second time here); such a row
+// with no name typed is left out.
 function gatewayAliasesAsk(k) {
   const ed = el("div", "editor alias-ask");
   const head = el("div", "ehead");
   head.append(el("b", "", t("Model names")));
   const rows = Object.entries(k.aliases || {});
+  // the key's own picks, by their ids: no pattern, provider's every model
+  // or "No model", and none a name already stands for
+  for (const m of k.models || []) {
+    if (!m.includes("/") || m.includes("*") || /^re:/i.test(m)) continue;
+    if (rows.some((r) => r[1].toLowerCase() === m.toLowerCase())) continue;
+    const row = ["", m];
+    row.seed = true;
+    rows.push(row);
+  }
   let models = null;  // the models a row may pick
   const box = el("div", "headers aliases");
   const bar = el("div", "bar");
@@ -461,13 +573,14 @@ function gatewayAliasesAsk(k) {
   cancel.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); };
   const go = el("button", "text primary", t("Save"));
   // a row with a name and no model, or a model and no name, isn't one yet;
-  // a row with neither is left out
-  const half = () => rows.some(([n, m]) => !!n.trim() !== !!m);
+  // a row with neither is left out, as is one the key's models started
+  // with and no name was typed in
+  const half = () => rows.some((r) => !!r[0].trim() !== !!r[1] && !r.seed);
   const check = () => { go.disabled = half(); };
-  // the models a row may pick, in the model picker: a key's models, not
-  // its accounts and keys; read once the editor opens
-  const loaded = api("caller-keys/models").then((r) => { models = (r.models || []).filter((m) => !m.account && !m.key); }, (err) => status(t(err.message), "err"));
-  const pick = (row) => ({ value: row[1], models: models || [], name: row[1] ? "" : t("Pick a model"), onPick: (v) => { row[1] = v; draw(rows.indexOf(row)); check(); } });
+  // the models a row may pick, in the model picker: those this key may
+  // use, not its accounts and keys; read once the editor opens
+  const loaded = api("caller-keys/models?key=" + encodeURIComponent(k.id)).then((r) => { models = (r.models || []).filter((m) => !m.account && !m.key); }, (err) => status(t(err.message), "err"));
+  const pick = (row) => ({ value: row[1], models: models || [], name: row[1] ? "" : t("Pick a model"), onPick: (v) => { row[1] = v; row.seed = false; draw(rows.indexOf(row)); check(); } });
   const draw = (at = -1) => {
     box.replaceChildren();
     rows.forEach((row, i) => {
@@ -694,6 +807,37 @@ const groupOptions = (groups, out) => (groups || []).map((g) => ({ v: (out ? "!@
 // providers' poll) doesn't drop the click
 let keyModelsLoading = null;
 
+// foldMenu folds the open menu's models unticked in their provider's
+// editor (o.folded, the provider) behind that provider's Show all row
+// (o.unfolds): a click shows them in place, the focus on the first, and a
+// search finds them, the Show all rows gone while it searches (ati121 on
+// GitHub, #10932). openProtoMenu draws a .pm-item per option, in order,
+// and its own search shows what matches first.
+function foldMenu(opts) {
+  const box = document.querySelector(".proto-menu"), q = box?.querySelector(".sc-q");
+  if (!box || !opts.some((o) => o.folded)) return;
+  const items = [...box.querySelectorAll(".pm-item")], opened = new Set();
+  const show = () => items.forEach((b, i) => {
+    const o = opts[i], s = q?.value.trim();
+    if (o.unfolds) b.hidden = !!s || opened.has(o.unfolds);
+    else if (o.folded && !s) b.hidden = !opened.has(o.folded);
+  });
+  items.forEach((b, i) => {
+    const o = opts[i];
+    if (!o.unfolds) return;
+    b.setAttribute("role", "menuitem");
+    b.setAttribute("aria-expanded", "false");
+    b.addEventListener("click", () => {
+      b.setAttribute("aria-expanded", "true");
+      opened.add(o.unfolds);
+      show();
+      items.find((m, j) => opts[j].folded === o.unfolds)?.focus({ preventScroll: true });
+    });
+  });
+  q?.addEventListener("input", show);
+  show();
+}
+
 // gatewayModelsBadge picks the models and the accounts a key may use, in
 // the app's menu: "All models" on hover when it may use any, else which
 // it may, always shown. A pick is sent when the menu closes.
@@ -757,7 +901,13 @@ function gatewayModelsBadge(k) {
       ofProvider.set(under, [...(ofProvider.get(under) || []), o]);
     }
     let listed = "";  // the provider whose models the list is in
+    // a model unticked in its provider's editor folds away behind a Show
+    // all row after the provider's models, unless the key has it
+    // (ati121 on GitHub, #10932); a search finds it all the same
+    let folded = 0;
     const endBlock = () => {
+      if (folded) opts.push({ v: "\x00", unfolds: listed, name: "Show all", note: t(folded === 1 ? "{n} model" : "{n} models", { n: folded }) });
+      folded = 0;
       for (const o of ofProvider.get(listed) || []) opts.push(o);
       ofProvider.delete(listed);
       listed = "";
@@ -786,7 +936,9 @@ function gatewayModelsBadge(k) {
       // asks it whatever the key may use, and the key may ask it itself
       // (/v1/systemone, another magpie's list) only when it is picked
       // (Kautism on Discord)
-      opts.push({ v: m.id, find: m.id, name: m.name, note: m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id, literalName: true });
+      const fold = m.unticked && !ms.some((v) => v.toLowerCase() === m.id.toLowerCase());
+      if (fold) folded++;
+      opts.push({ v: m.id, find: m.id, name: m.name, note: m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id, literalName: true, folded: fold ? m.provider : undefined });
     }
     endBlock();
     // a provider serving no model now can still be allowed whole, for the
@@ -831,6 +983,7 @@ function gatewayModelsBadge(k) {
         }
       })();
     }, "Models this key may use", "sess-menu", "right", false, "Search models, or type re: and a pattern");
+    foldMenu(opts);
     // "re:^gpt-" and Enter adds the pattern (a regular expression the
     // gateway checks every model id against); the server refuses a bad one
     const q = document.querySelector(".proto-menu .sc-q");
@@ -999,17 +1152,22 @@ function gatewayQuotasBadge(k) {
 // user's own; more wait in a queue and go in order
 const KEY_CONC = [1, 2, 3, 5, 10];
 function gatewayConcurrencyBadge(k) {
-  const own = k.maxConcurrency || 0;
+  const own = k.maxConcurrency || 0, none = !!(own && k.noQueue);
   const b = el("button", "amodels key-conc" + (own ? " set" : ""));
   b.type = "button";
   b.textContent = own ? t("{n} at once", { n: own }) : t("No limit at once");
-  b.title = own ? t("At most {n} requests of this key at once; more wait in a queue and go in order", { n: own }) : t("No limit on this key's requests at once");
+  b.title = none ? t("At most {n} requests of this key at once; one more is turned away at once", { n: own })
+    : own ? t("At most {n} requests of this key at once; more wait in a queue and go in order", { n: own }) : t("No limit on this key's requests at once");
   b.setAttribute("aria-label", t("Requests at once"));
   b.setAttribute("aria-haspopup", "menu");
   b.setAttribute("aria-expanded", "false");
   const set = async (v) => {
     const out = await gatewayKeyAction("concurrency-key", { key: k.id, maxConcurrency: v });
     if (out) status(v ? t("{who}: at most {n} requests at once", { who: k.name, n: v }) : t("{who}: no limit on requests at once", { who: k.name }), "ok");
+  };
+  const queueNone = async (on) => {
+    const out = await gatewayKeyAction("concurrency-key", { key: k.id, maxConcurrency: own, noQueue: on });
+    if (out) status(on ? t("{who}: one more past the limit is turned away at once", { who: k.name }) : t("{who}: more past the limit wait in a queue", { who: k.name }), "ok");
   };
   // Other…: a number of the user's own, in the badge's place
   const other = () => {
@@ -1038,8 +1196,12 @@ function gatewayConcurrencyBadge(k) {
     const nums = !own || KEY_CONC.includes(own) ? KEY_CONC : [...KEY_CONC, own].sort((x, y) => x - y);
     const opts = [{ v: 0, name: "No limit", note: "Any number at once" }, ...nums.map((n) => ({ v: n, name: String(n), note: "", literalName: true })),
       { v: -1, name: "Other…", note: "A number of your own, up to 1000" }];
+    // beside the number, once there is one: none waits past it
+    // (hxy920830 on X: an agent's limit without the queue)
+    if (own) opts.push({ v: -2, name: "No queue", note: "One more is turned away at once", ticked: none });
     openProtoMenu(b, opts, own, (v) => {
       if (v === -1) return other();
+      if (v === -2) return queueNone(!none);
       if (v !== own) set(v);
     }, "Requests at once", "sess-menu");
   };
@@ -1176,7 +1338,7 @@ function gatewayRoutingBadge(k) {
   return b;
 }
 
-// A key's masking (y0ngb1n on X): as Settings › Privacy says, always on, or
+// A key's masking (y0ngb1n on X): as Settings › Privacy & Security says, always on, or
 // off for a device the user trusts. A request with no key (this
 // computer's own) follows the settings. A key that follows them says what
 // they do now (CNSA0422 on X: a bare "Masking" read as off, while the
@@ -1195,7 +1357,7 @@ function gatewayRedactBadge(k) {
   const s = prefs || state?.settings;
   const now = own || (s ? (s.redact || s.redactPersonal || s.redactWords?.length ? "on" : "off") : "");
   b.textContent = t(now === "on" ? "Masking on" : now === "off" ? "Masking off" : "Masking");
-  b.title = t(own === "on" ? "This key's requests are always masked" : own === "off" ? "This key's requests are never masked" : "This key's requests are masked as Settings › Privacy says");
+  b.title = t(own === "on" ? "This key's requests are always masked" : own === "off" ? "This key's requests are never masked" : "This key's requests are masked as Settings › Privacy & Security says");
   b.setAttribute("aria-label", t("Masking"));
   b.setAttribute("aria-haspopup", "menu");
   b.setAttribute("aria-expanded", "false");
@@ -1217,17 +1379,34 @@ function gatewayRedactBadge(k) {
 // "hours" every N hours (#2102), a subscription's 5-hour window's pace,
 // "account" follows one subscription account's window, its 5 hours or its
 // week, and resets when that does (ljayic on X); "total" never resets by
-// itself, only by Reset (@Cyrus_4433 on X)
-const limitPeriods = ["day", "week", "month", "days", "hours", "account", "total"];
-const limitPer = { day: "per day", week: "per week", month: "per month", days: "Every N days", hours: "Every N hours", account: "An account's window", total: "in total" };
+// itself, only by Reset (@Cyrus_4433 on X). "monthly-reset" is the
+// editor's own: a month that renews on a day, time and zone of its own
+// (OoopsHh on X), kept as "month" with its monthly, as a provider key's
+// spend cap with a custom reset is (keyspend.js)
+const limitPeriods = ["day", "week", "month", "monthly-reset", "days", "hours", "account", "total"];
+const limitPer = { day: "per day", week: "per week", month: "per month", "monthly-reset": "Custom monthly reset", days: "Every N days", hours: "Every N hours", account: "An account's window", total: "in total" };
+const limitPerMenu = { "monthly-reset": ["Per month with a custom reset…", "Choose the day, time and time zone"] };
 const cyclic = (period) => period === "days" || period === "hours";
 // perWords is a limit's window as the badge says it: "per week", "every
-// 10 days", "every 5 hours", "5h of codex/Work"
+// 10 days", "every 5 hours", "5h of codex/Work", "per month from day 15"
 const perWords = (period, days, hours, l) => period === "days"
   ? (days === 1 ? t("every 1 day") : t("every {n} days", { n: days }))
   : period === "hours" ? (hours === 1 ? t("every 1 hour") : t("every {n} hours", { n: hours }))
     : period === "account" ? acctWindowWords(l?.account, l?.accountWindow)
-      : t(limitPer[period] || period);
+      : period === "month" && l?.monthly ? t("per month from day {day}", { day: l.monthly.day })
+        : t(limitPer[period] || period);
+// limitClock is a monthly reset's time, "09:30"
+const limitClock = (r) => String(r?.hour || 0).padStart(2, "0") + ":" + String(r?.minute || 0).padStart(2, "0");
+// limitZoneOK: z is a time zone this browser knows, or none (magpie's)
+const limitZoneOK = (z) => {
+  if (!z) return true;
+  try { new Intl.DateTimeFormat("en", { timeZone: z }); return true; } catch { return false; }
+};
+// limitResetDay reads a reset day: a whole number from 1 to 31, else NaN
+const limitResetDay = (v) => {
+  const s = String(v ?? "").trim();
+  return /^\d{1,2}$/.test(s) && +s >= 1 && +s <= 31 ? +s : NaN;
+};
 // acctWindowWords names an account's window: "5h of codex/Work"
 const acctWindowWords = (account, window) => account && window
   ? t("{window} of {account}", { window, account: accountShown(account) }) : t(limitPer.account);
@@ -1280,8 +1459,12 @@ function limitDraft(k, n) {
   const l = keyLimits(k)[n] || {};
   const taken = keyLimits(k).map((x) => x.period);
   // a new one in a window the key has no limit in yet: a week beside 5 hours
-  const period = l.period || (n ? ["week", "hours", "day", "month"].find((p) => !taken.includes(p)) || "days" : "day");
-  return { id: k.id, n, period, days: l.days ? String(l.days) : "", hours: l.hours ? String(l.hours) : (n && period === "hours" ? "5" : ""), tokens: l.tokens ? String(l.tokens) : "", cost: l.cost ? String(l.cost) : "", cacheReads: !!l.cacheReads, models: [...(l.models || [])], account: l.account || "", accountWindow: l.accountWindow || "", usedPct: l.usedPct ? String(l.usedPct) : "" };
+  const period = l.monthly ? "monthly-reset" : l.period || (n ? ["week", "hours", "day", "month"].find((p) => !taken.includes(p)) || "days" : "day");
+  // a month of its own: the day it renews on, its time and zone, at first
+  // the 1st at midnight in this browser's zone, as a provider key's cap
+  const r = l.monthly;
+  const reset = { resetDay: String(r?.day || 1), resetAt: r ? limitClock(r) : "00:00", resetZone: r ? r.zone || "" : Intl.DateTimeFormat().resolvedOptions().timeZone || "" };
+  return { id: k.id, n, period, ...reset, days: l.days ? String(l.days) : "", hours: l.hours ? String(l.hours) : (n && period === "hours" ? "5" : ""), tokens: l.tokens ? String(l.tokens) : "", cost: l.cost ? String(l.cost) : "", cacheReads: !!l.cacheReads, models: [...(l.models || [])], account: l.account || "", accountWindow: l.accountWindow || "", usedPct: l.usedPct ? String(l.usedPct) : "" };
 }
 // bindingUsed is the limit holding a key most: of those spent, the one
 // that resets last, as it is refused until then (one whose reset isn't
@@ -1350,8 +1533,17 @@ function gatewayLimitLine(k, u) {
       : u.period === "total"
       ? t("Counted from {start}", { start: new Date(u.start).toLocaleString(intlLang()) })
       : t("Counted from {start}; resets {when}", { start: new Date(u.start).toLocaleString(intlLang()), when: at.toLocaleString(intlLang()) }))
+    + (u.monthly ? "\n" + t("Renews on day {day} at {time} ({zone}). Next reset: {next}", { day: u.monthly.day, time: limitClock(u.monthly), zone: u.monthly.zone || t("the magpie time zone"), next: limitZoned(at, u.monthly.zone) }) : "")
     + (u.unpriced ? "\n" + t("{n} calls without a known price aren't in the cost", { n: u.unpriced }) : "");
   return line;
+}
+
+// limitZoned is a reset's time in the limit's own zone, as a provider
+// key's cap tells it (keyspend.js); in this browser's when it doesn't
+// know that zone
+function limitZoned(at, zone) {
+  const o = { dateStyle: "medium", timeStyle: "short" };
+  try { return at.toLocaleString(intlLang(), zone ? { ...o, timeZone: zone } : o); } catch { return at.toLocaleString(intlLang(), o); }
 }
 
 // gatewaySpendLine says what a key has used today, this month and in
@@ -1380,7 +1572,9 @@ function gatewayLimitEditor(k) {
   box.onclick = (e) => e.stopPropagation();
   const limits = keyLimits(k), n = d.n || 0, used = keyUsed(k)[n];
   const kept = limits[n] || {};
-  const changed = () => d.period !== (kept.period || "day") || limitTokens(d.tokens) !== (kept.tokens || 0)
+  const keptPeriod = kept.monthly ? "monthly-reset" : kept.period || "day";
+  const changed = () => d.period !== keptPeriod || limitTokens(d.tokens) !== (kept.tokens || 0)
+    || (d.period === "monthly-reset" && (limitResetDay(d.resetDay) !== kept.monthly?.day || d.resetAt !== limitClock(kept.monthly) || d.resetZone.trim() !== (kept.monthly?.zone || "")))
     || limitCost(d.cost) !== (kept.cost || 0) || d.cacheReads !== !!kept.cacheReads
     || (d.period === "days" && limitDays(d.days) !== kept.days)
     || (d.period === "hours" && limitHours(d.hours) !== kept.hours)
@@ -1401,6 +1595,7 @@ function gatewayLimitEditor(k) {
     hl.hidden = d.period !== "hours";
     al.hidden = d.period !== "account";
     sl.hidden = d.period !== "account";
+    rl.hidden = d.period !== "monthly-reset";
   };
   // the days of a cycle, shown for "every N days"
   const days = input(d.days, "10");
@@ -1434,6 +1629,19 @@ function gatewayLimitEditor(k) {
   pct.inputMode = "numeric";
   const sl = el("label", "klf-field klf-days klf-stop");
   sl.append(el("span", "klf-name", t("Stop at account use, %")), pct);
+  // a month of its own (OoopsHh on X): the day, time and zone it renews
+  // at, a row of their own under the caps, shown only for it
+  const rDay = input(d.resetDay, "1–31");
+  rDay.setAttribute("aria-label", t("Reset day of the month"));
+  rDay.inputMode = "numeric";
+  const rAt = input(d.resetAt, "00:00", "time");
+  rAt.setAttribute("aria-label", t("Reset time"));
+  const rZone = input(d.resetZone, "Asia/Shanghai");
+  rZone.setAttribute("aria-label", t("Time zone"));
+  const rField = (name, i) => { const f = el("label", "klf-field"); f.append(el("span", "klf-name", t(name)), i); return f; };
+  const rl = el("div", "klf-renew");
+  rl.title = t("Days 29–31 use the month's last day. An empty time zone follows magpie's time zone");
+  rl.append(rField("Day", rDay), rField("Time", rAt), rField("Time zone", rZone));
   paintPeriod();
   const tokens = input(d.tokens, t("No token cap"));
   tokens.setAttribute("aria-label", t("Token limit"));
@@ -1461,7 +1669,7 @@ function gatewayLimitEditor(k) {
   paintModels();
   const ml = el("label", "klf-field klf-models");
   ml.append(el("span", "klf-name", t("Models")), models);
-  fields.append(pl, dl, hl, al, tl, cl, sl, ml);
+  fields.append(pl, dl, hl, al, tl, cl, sl, rl, ml);
   // a key's limits (#2227), each a tab, when it has more than one or one
   // is being added: the editor is of one at a time
   let which = null;
@@ -1500,6 +1708,9 @@ function gatewayLimitEditor(k) {
       : d.period === "hours" && Number.isNaN(limitHours(d.hours)) ? t("Hours is a whole number from 1 to 8760")
       : d.period === "account" && !d.account ? t("Pick an account's window")
       : d.period === "account" && Number.isNaN(limitPct(d.usedPct)) ? t("Stop at is a whole percent from 1 to 100")
+      : d.period === "monthly-reset" && Number.isNaN(limitResetDay(d.resetDay)) ? t("A reset day is a whole number from 1 to 31")
+      : d.period === "monthly-reset" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(d.resetAt) ? t("The reset time is a 24-hour time")
+      : d.period === "monthly-reset" && !limitZoneOK(d.resetZone.trim()) ? t("The time zone is an IANA name such as Asia/Shanghai")
       : Number.isNaN(limitTokens(d.tokens)) ? t("Tokens is a count, like 2000000 or 2M")
         : Number.isNaN(limitCost(d.cost)) ? t("The cost is US dollars, like 5 or 2.50") : "";
     err.textContent = bad;
@@ -1512,12 +1723,13 @@ function gatewayLimitEditor(k) {
     e.preventDefault();
     e.stopPropagation();
     if (period.classList.contains("open")) return closeProtoMenu();
-    openProtoMenu(period, limitPeriods.map((p) => ({ v: p, name: t(limitPer[p]), note: "", literalName: true })), d.period, (v) => {
+    openProtoMenu(period, limitPeriods.map((p) => ({ v: p, name: t(limitPerMenu[p]?.[0] || limitPer[p]), note: limitPerMenu[p] ? t(limitPerMenu[p][1]) : "", literalName: true })), d.period, (v) => {
       d.period = v;
       paintPeriod();
       update();
       if (v === "days") days.focus({ preventScroll: true });
       if (v === "hours") hours.focus({ preventScroll: true });
+      if (v === "monthly-reset") rDay.focus({ preventScroll: true });
     }, "Limit window", "sess-menu");
   };
   acct.onclick = async (e) => {
@@ -1548,16 +1760,27 @@ function gatewayLimitEditor(k) {
     if (!models.isConnected || gatewayLimit !== d) return;
     const opts = [{ v: "", name: "All models", note: "" }];
     const seen = new Set();
+    // a model unticked in its provider's editor folds away as in the key's
+    // own list (#10932), unless the limit counts it
+    let folded = 0, listed = "";
+    const fold = () => {
+      if (folded) opts.push({ v: "\x00", unfolds: listed, name: "Show all", note: t(folded === 1 ? "{n} model" : "{n} models", { n: folded }) });
+      folded = 0;
+    };
     // a routing group isn't one: what it picks is counted by the model
     // that served the call
     for (const m of list || []) {
       if (m.group) continue;
+      if (m.provider !== listed) { fold(); listed = m.provider; }
       if (!seen.has(m.provider)) {
         seen.add(m.provider);
         opts.push({ v: m.provider + "/*", find: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       }
-      opts.push({ v: m.id, find: m.id, name: m.name, note: m.id, literalName: true });
+      const away = m.unticked && !d.models.some((v) => v.toLowerCase() === m.id.toLowerCase());
+      if (away) folded++;
+      opts.push({ v: m.id, find: m.id, name: m.name, note: m.id, literalName: true, folded: away ? m.provider : undefined });
     }
+    fold();
     for (const v of d.models) if (!opts.some((o) => o.v === v)) opts.push({ v, name: v, note: "Not served now", literalName: true });
     // a relay's hundreds are narrowed as the key's own list is (Norharbor_
     // on X): by a model's name or its id
@@ -1566,15 +1789,19 @@ function gatewayLimitEditor(k) {
       paintModels();
       update();
     }, "Models this limit counts", "sess-menu", "left", false, "Search models");
+    foldMenu(opts);
   };
   days.oninput = () => { d.days = days.value; update(); };
   hours.oninput = () => { d.hours = hours.value; update(); };
   tokens.oninput = () => { d.tokens = tokens.value; update(); };
   cost.oninput = () => { d.cost = cost.value; update(); };
   pct.oninput = () => { d.usedPct = pct.value; update(); };
+  rDay.oninput = () => { d.resetDay = rDay.value; update(); };
+  rAt.oninput = () => { d.resetAt = rAt.value; update(); };
+  rZone.oninput = () => { d.resetZone = rZone.value; update(); };
   cb.onchange = () => { d.cacheReads = cb.checked; update(); };
   const close = () => { gatewayLimit = null; renderGatewayKeys(); };
-  for (const i of [days, hours, tokens, cost, pct]) i.onkeydown = (e) => {
+  for (const i of [days, hours, tokens, cost, pct, rDay, rAt, rZone]) i.onkeydown = (e) => {
     e.stopPropagation();
     if (e.key === "Escape") close();
     else if (e.key === "Enter" && !save.disabled) save.click();
@@ -1585,7 +1812,12 @@ function gatewayLimitEditor(k) {
     if (save.disabled) return;
     save.disabled = true;
     const tk = limitTokens(d.tokens), c = limitCost(d.cost), stop = d.period === "account" ? limitPct(d.usedPct) : 0;
-    const limit = tk || c || stop ? { period: d.period, tokens: tk, cost: c, cacheReads: d.cacheReads } : null;
+    const own = d.period === "monthly-reset";
+    const limit = tk || c || stop ? { period: own ? "month" : d.period, tokens: tk, cost: c, cacheReads: d.cacheReads } : null;
+    if (limit && own) {
+      const [hour, minute] = d.resetAt.split(":").map(Number);
+      limit.monthly = { day: limitResetDay(d.resetDay), hour, minute, zone: d.resetZone.trim() };
+    }
     if (limit && stop) limit.usedPct = stop;
     if (limit && d.models.length) limit.models = d.models;
     if (limit && d.period === "days") limit.days = limitDays(d.days);
@@ -1702,11 +1934,14 @@ const restShown = (r) => !!r && (r.notice && !(Date.parse(r.until) > 0) || new D
 // its card (.hint-row); a touch screen keeps the vendor's words in place.
 // An account its vendor disabled for its terms (by "disabled", Rest.Vendor)
 // says so, with no time: it is out until Check again or Remove (canlee886
-// on X: one of two agy accounts banned, and no row said which).
+// on X: one of two agy accounts banned, and no row said which). A ChatGPT
+// API account OpenAI won't let share its plan (by "ineligible") says that
+// the same way, with Add as ChatGPT: the way that account works (zyh6036
+// on X).
 function restLineOf(r, model, title, name, lifted) {
-  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), off = r.by === "disabled" && !r.notice;
-  const s = el("span", "key-rest" + (off ? " off" : ""), off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
-  if (off) title = t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
+  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), nope = r.by === "ineligible" && !r.notice, off = r.by === "disabled" && !r.notice || nope;
+  const s = el("span", "key-rest" + (off ? " off" : ""), nope ? t("Not eligible for subscription sharing") : off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
+  if (off) title = nope ? t("The gateway leaves this account out until you check it again or remove it.") : t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
   const go = el("button", "text key-unrest", t(off ? "Check again" : "Try now"));
   go.onclick = async (e) => {
     e.stopPropagation();
@@ -1721,11 +1956,17 @@ function restLineOf(r, model, title, name, lifted) {
   // its .hint lines: .key-rest-said, then .key-rest-why (what the rest
   // means, and what Try now does)
   const line = el("div", "key-rest-line hint-row", s), add = (c, x) => line.append(el("span", "hint key-rest-" + c, x));
-  if (r.error) add("said", r.error);
+  // the vendor's words, magpie's hint after them in the reader's language
+  if (r.error) add("said", tHint(r.error));
   add("why", r.notice ? t(e ? "The gateway asks it again; this shows until the limit resets" : "The gateway asks it again; this shows until a request on it is answered") : title);
   // a key reaches the card: a notice has no Try now to stop on
   if (r.notice) s.tabIndex = 0;
   else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : "Ends the rest: the next request asks it again. Refused again, it rests again."));
+  if (nope) {
+    const as = el("button", "text key-as-chatgpt", t("Add as ChatGPT"));
+    as.onclick = (e) => { e.stopPropagation(); pluginSignIn("codex", e); };
+    line.append(as);
+  }
   return line;
 }
 
@@ -1735,6 +1976,7 @@ const accountRestLines = (p, user) => {
 };
 
 // a key's rest, worded as the Routing page words a failure
-const KEY_FAIL = { rate: "rate limited", credit: "out of credit", quota: "quota used up", other: "failed", auth: "sign-in required", verify: "needs verification", refused: "refused (safety filter)", proxy: "proxy not reachable", slow: "slow to start", suspended: "suspended by the vendor", restricted: "restricted by the vendor" };
-// Rest.Rate: the vendor called it a rate limit
-const keyFail = (r) => r.why === "quota" && r.rate ? KEY_FAIL.rate : KEY_FAIL[r.why] || "failed";
+const KEY_FAIL = { rate: "rate limited", credit: "out of credit", quota: "quota used up", other: "failed", auth: "sign-in required", verify: "needs verification", refused: "refused (safety filter)", proxy: "proxy not reachable", slow: "slow to start", suspended: "suspended by the vendor", restricted: "restricted by the vendor", overloaded: "servers overloaded" };
+// Rest.Rate: the vendor called it a rate limit; Rest.By "overloaded":
+// the vendor's servers were too busy, not the account (DongMou85990 on X)
+const keyFail = (r) => r.why === "quota" && r.rate ? KEY_FAIL.rate : r.why === "other" && r.by === "overloaded" ? KEY_FAIL.overloaded : KEY_FAIL[r.why] || "failed";

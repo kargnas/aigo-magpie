@@ -224,6 +224,15 @@ func (l *Library) putText(p, text string) error {
 	return edit.WriteAtomic(p, []byte(text))
 }
 
+// ExtraText is what the agent's own additions hold in the library, its
+// twins' left out; "" for an agent magpie writes nothing for.
+func ExtraText(agent string) string {
+	if checkAgent(agent) != nil {
+		return ""
+	}
+	return readText(extraPath(agent))
+}
+
 func extraPath(agent string) string {
 	return filepath.Join(Dir(), "instructions", fileName(agent)+".md")
 }
@@ -262,26 +271,48 @@ func writeText(path, text string) error {
 	return edit.WriteAtomic(path, []byte(text+"\n"))
 }
 
-// wanted is what magpie writes into the agent's file: the text of each
-// set on for it, in the list's order, the agent's own additions after
-// them, and memory's published digest for it last; "" for nothing.
-func (l *Library) wanted(agent string) string {
-	if !slices.Contains(l.Instructions.Agents, agent) {
-		return ""
+// wanted is what magpie writes into the agent's file: the main rule of
+// each set on for it, in the list's order, the agent's own additions
+// after them (extraFor: a twin's, when it has none), and memory's
+// published digest for it last; "" for nothing. A set's sub-rules are
+// files beside it (plan).
+func (l *Library) wanted(agent string, all []*Target) string {
+	return l.plan(agent, all).part
+}
+
+// extraFor is what the agent gets besides the shared text: its own
+// additions, else those of an agent reading the very same file (a twin,
+// oneRowAFile's Same). Antigravity's app and agy read one GEMINI.md, and
+// the file holds the part of whichever is switched on: text kept for the
+// one switched on before was lost when the other took the file over.
+func (l *Library) extraFor(agent string, all []*Target) string {
+	if x := readText(extraPath(agent)); x != "" {
+		return x
 	}
-	texts := []string{}
-	for _, s := range l.onSets() {
-		if s.gives(agent) {
-			texts = append(texts, setText(l.textPath(s.ID)))
+	for _, t := range l.twinsOf(agent, all) {
+		if x := readText(extraPath(t)); x != "" {
+			return x
 		}
 	}
-	parts := []string{}
-	for _, s := range append(texts, readText(extraPath(agent)), l.memoryDigest(agent)) {
-		if s != "" {
-			parts = append(parts, s)
+	return ""
+}
+
+// twinsOf are the other agents in all whose instructions are the agent's
+// very file (instrFile), in all's order.
+func (l *Library) twinsOf(agent string, all []*Target) []string {
+	i := slices.IndexFunc(all, func(t *Target) bool { return t.Agent.ID == agent && t.Instructions != "" })
+	if i < 0 {
+		return nil
+	}
+	me := all[i]
+	k := l.instrFile(me.Instructions)
+	var out []string
+	for _, o := range all {
+		if o.Agent.ID != agent && o.Instructions != "" && o.Field == me.Field && l.instrFile(o.Instructions) == k {
+			out = append(out, o.Agent.ID)
 		}
 	}
-	return markersOut(strings.Join(parts, "\n\n"))
+	return out
 }
 
 // setPaths are where the texts of the sets on for the agent are kept.
@@ -419,8 +450,22 @@ func own(file string) string {
 		lines := strings.Split(file, "\n")
 		lines = slices.DeleteFunc(lines, func(s string) bool { return strings.TrimSpace(s) == blockEnd })
 		file = strings.Join(lines, "\n")
-		for strings.Contains(file, "\n\n\n") {
-			file = strings.ReplaceAll(file, "\n\n\n", "\n\n")
+		if strings.Contains(file, "\n\n\n") {
+			var b strings.Builder
+			b.Grow(len(file))
+			run := 0
+			for i := range len(file) {
+				if file[i] == '\n' {
+					run++
+					if run <= 2 {
+						b.WriteByte('\n')
+					}
+				} else {
+					run = 0
+					b.WriteByte(file[i])
+				}
+			}
+			file = b.String()
 		}
 	}
 	return strings.TrimSpace(file)
@@ -509,14 +554,19 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		// the file is the part of another agent that reads it, switched
 		// on: Antigravity's app, switched off, took agy's part out of
 		// ~/.gemini/config/GEMINI.md they both read, as soon as agy's
-		// was written (vizmoe42 on X)
-		a.Instructions, a.InstrHash = false, ""
+		// was written (vizmoe42 on X). Its sub-rules' files are the
+		// other's to write now, at the same places: left as they are
+		a.Instructions, a.InstrHash, a.InstrFiles = false, "", nil
 		return
 	}
 	if slices.Contains(l.Instructions.Agents, id) {
 		// a text that can't be read is unknown, not empty: writing what
 		// is left would take the agent's part out or cut it down (#5709)
-		for _, p := range append(l.setPaths(id), extraPath(id)) {
+		paths := append(l.setPaths(id), extraPath(id))
+		for _, tw := range l.twinsOf(id, all) {
+			paths = append(paths, extraPath(tw))
+		}
+		for _, p := range paths {
 			if err := unreadable(p); err != nil {
 				res.fail(id, "instructions", err)
 				return
@@ -529,24 +579,36 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 			}
 		}
 	}
-	want := l.wanted(id)
+	plan := l.plan(id, all)
+	want := plan.part
 	raw, err := instrRead(t)
 	if err != nil {
 		res.fail(id, "instructions", err)
 		return
 	}
+	// the sub-rules' files beside the file go as the part does, written
+	// or taken out, whatever of the part is written below; not when the
+	// library reads empty (instructionsLost), as the part isn't
+	files := plan.files
+	subs := true
+	defer func() {
+		if subs {
+			a.InstrFiles = syncSubFiles(t, a.InstrFiles, files, b, res)
+		}
+	}()
 	file := string(raw)
 	if t.Identity && want != "" && own(strings.ReplaceAll(file, "\r\n", "\n")) == "" {
 		// the agent reads a file with any text in it instead of its own
 		// identity, and seeds that identity only into a missing one: magpie's
 		// part alone would take it away for good (Hermes's SOUL.md, #7551),
 		// so it waits for the agent's file, and a part there goes out
-		want = ""
+		want, files = "", nil
 	}
 	if l.isSetFile(t.Instructions) {
 		// the agent reads the set's own file, so it has the text already:
 		// magpie writes no part into it, and takes out one written before
 		a.Instructions, a.InstrHash = false, ""
+		files = nil
 		file = strings.ReplaceAll(file, "\r\n", "\n")
 		if !strings.Contains(file, blockBegin) && !strings.Contains(file, blockEnd) {
 			return
@@ -591,6 +653,7 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 			red = "; the last write on record hashes empty, a library reset under the agents"
 		}
 		log.Printf("library: %s: nothing to write, %s still holds magpie's part%s: left alone", id, t.Instructions, red)
+		subs = false
 		return
 	}
 	if ok && want != "" && a.InstrHash != "" && hash(have) != a.InstrHash && hash(want) == a.InstrHash {
@@ -627,24 +690,66 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 // holds when it is also the file of other agents in all: the first of
 // them switched on, "" when none is. Antigravity's app and agy both read
 // ~/.gemini/config/GEMINI.md; one switched off takes nothing out of the
-// file the other is switched on for.
+// file the other is switched on for. A file is the same one through a
+// link too (instrFile): ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md linked
+// to one ~/.agents/AGENTS.md had Codex, switched on, write its part and
+// Claude Code, switched off, take it out in the same sync, so the file
+// Codex reads was empty (孙笑川 on Discord).
 func (l *Library) instrOwner(t *Target, all []*Target) string {
-	p := filepath.Clean(t.Instructions)
+	p := l.instrFile(t.Instructions)
 	for _, o := range all {
-		if o.Instructions != "" && o.Field == t.Field && filepath.Clean(o.Instructions) == p && slices.Contains(l.Instructions.Agents, o.Agent.ID) {
+		if o.Instructions != "" && o.Field == t.Field && slices.Contains(l.Instructions.Agents, o.Agent.ID) && l.instrFile(o.Instructions) == p {
 			return o.Agent.ID
 		}
 	}
 	return ""
 }
 
+// instrFile is a key of the file an instructions path is, the same for
+// every path that reaches it: a link to it, a hard link, or a link to a
+// file not made yet. Looked up once a change, as every
+// agent's owner is asked for in each sync; an agent's file in WSL is a
+// round trip to the distro.
+func (l *Library) instrFile(p string) string {
+	p = filepath.Clean(p)
+	if k, ok := l.instrFiles[p]; ok {
+		return k
+	}
+	if l.instrFiles == nil {
+		l.instrFiles = map[string]string{}
+	}
+	// links followed, a link to a file not there yet too, so a key found
+	// before a write made the file is the one found after it
+	r, err := edit.Target(p)
+	if err != nil {
+		r = p
+	}
+	k := realBelow(r)
+	if st, err := os.Stat(p); err == nil {
+		i := slices.IndexFunc(l.instrStats, func(s instrStat) bool { return os.SameFile(s.info, st) })
+		if i >= 0 {
+			k = l.instrStats[i].key // a hard link
+		} else {
+			l.instrStats = append(l.instrStats, instrStat{st, k})
+		}
+	}
+	l.instrFiles[p] = k
+	return k
+}
+
+// instrStat is a file instrFile found there, and its key.
+type instrStat struct {
+	info os.FileInfo
+	key  string
+}
+
 // wantedIn is what the file t's instructions are in is to hold: the part
 // of the agent switched on for it (instrOwner), else t's agent's own.
 func (l *Library) wantedIn(t *Target, all []*Target) string {
 	if o := l.instrOwner(t, all); o != "" {
-		return l.wanted(o)
+		return l.wanted(o, all)
 	}
-	return l.wanted(t.Agent.ID)
+	return l.wanted(t.Agent.ID, all)
 }
 
 // AgentInstructions is one agent's instructions file as the page shows it.
@@ -673,6 +778,9 @@ type AgentInstructions struct {
 	// theirs too, named for all of them; Agent is the one whose part the
 	// file holds (instrOwner), else the first.
 	Same []string `json:"same,omitempty"`
+	// SharedBy are the detected host agents that read this agent's shared
+	// folder when the agent itself isn't installed (#10798).
+	SharedBy []string `json:"sharedBy,omitempty"`
 }
 
 // InstructionsView is the Instructions page.
@@ -691,6 +799,18 @@ type SetView struct {
 	Agents []string `json:"agents,omitempty"` // the agents it is for; none is every one
 	Picked bool     `json:"picked,omitempty"` // Agents alone, none being none (InstrSet.Picked)
 	File   string   `json:"file,omitempty"`   // the user's own file it is kept in
+	// Subs are its sub-rules (InstrSet.Subs), and Issues the links in its
+	// files that lead nowhere
+	Subs   []SubView   `json:"subs,omitempty"`
+	Issues []LinkIssue `json:"issues,omitempty"`
+}
+
+// SubView is a sub-rule of a set: its path in the set, its text, and whether
+// it is locked against accidental edits, moves or removal.
+type SubView struct {
+	Name   string `json:"name"`
+	Text   string `json:"text"`
+	Locked bool   `json:"locked,omitempty"`
 }
 
 // ReadInstructions is the shared text and each agent's file.
@@ -711,17 +831,24 @@ func ReadInstructions() (*InstructionsView, error) {
 func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *InstructionsView {
 	v := &InstructionsView{Shared: setText(l.sharedPath()), Agents: []AgentInstructions{}}
 	for _, s := range l.sets() {
-		v.Sets = append(v.Sets, SetView{ID: s.ID, Name: s.Name, Text: setText(l.textPath(s.ID)), On: s.On, Agents: slices.Clone(s.Agents), Picked: s.Picked, File: s.File})
+		sv := SetView{ID: s.ID, Name: s.Name, Text: setText(l.textPath(s.ID)), On: s.On, Agents: slices.Clone(s.Agents), Picked: s.Picked, File: s.File}
+		for _, n := range s.Subs {
+			sv.Subs = append(sv.Subs, SubView{Name: n, Text: readText(subPath(s.ID, n)), Locked: slices.Contains(s.SubLocked, n)})
+		}
+		sv.Issues = l.setIssues(s)
+		v.Sets = append(v.Sets, sv)
 	}
 	var keys []string
+	keyOf := map[string]string{}
 	for _, t := range targets {
 		if t.Instructions == "" {
 			continue
 		}
-		keys = append(keys, filepath.Clean(t.Instructions)+"\x00"+t.Field)
+		keys = append(keys, l.instrFile(t.Instructions)+"\x00"+t.Field)
+		keyOf[t.Agent.ID] = keys[len(keys)-1]
 		id := t.Agent.ID
 		ai := AgentInstructions{Agent: id, Name: t.Agent.Name, Icon: t.Agent.Icon, Path: t.Instructions,
-			On: slices.Contains(l.Instructions.Agents, id), Extra: readText(extraPath(id)), Profile: t.Profile}
+			On: slices.Contains(l.Instructions.Agents, id), Extra: readText(extraPath(id)), Profile: t.Profile, SharedBy: t.SharedBy}
 		file := instrText(t)
 		if o := own(file); o != "" {
 			ai.Own = strings.Count(o, "\n") + 1
@@ -742,10 +869,21 @@ func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *In
 			keys = append(keys, "asleep\x00"+ai.Asleep+"\x00"+ai.Path)
 		}
 	}
-	// an agent on another computer syncing this library (elsewhere.go)
-	for _, ai := range l.elsewhereInstructions(onHere(targets, asleep)) {
+	// an agent on another computer syncing this library (elsewhere.go);
+	// one reading the file there of an agent listed here is that one's
+	// row (twinsHere: the Mac's agy, the Antigravity listed here)
+	here := onHere(targets, asleep)
+	twins := awayHere(here)
+	for _, ai := range l.elsewhereInstructions(here) {
 		v.Agents = append(v.Agents, ai)
-		keys = append(keys, "elsewhere\x00"+strings.Join(ai.Elsewhere, "\n")+"\x00"+ai.Path)
+		k := "elsewhere\x00" + strings.Join(ai.Elsewhere, "\n") + "\x00" + ai.Path
+		for _, id := range twins[ai.Agent] {
+			if keyOf[id] != "" {
+				k = keyOf[id]
+				break
+			}
+		}
+		keys = append(keys, k)
 	}
 	v.Agents = oneRowAFile(v.Agents, keys)
 	return v
@@ -785,6 +923,15 @@ func oneRowAFile(rows []AgentInstructions, keys []string) []AgentInstructions {
 	res := make([]AgentInstructions, 0, len(out))
 	for _, f := range out {
 		r := f.row
+		if r.Extra == "" {
+			// the text a twin has is the row's (extraFor)
+			for _, m := range f.members {
+				if m.Extra != "" {
+					r.Extra = m.Extra
+					break
+				}
+			}
+		}
 		if len(f.members) > 1 {
 			ms := slices.Clone(f.members)
 			// named shortest first, as the twins' chip is (Antigravity,
@@ -831,6 +978,15 @@ type InstructionsChange struct {
 	// (join): the page asks which when more than one is on, rather than
 	// giving it every set for every agent.
 	Join map[string]string `json:"join,omitempty"`
+	// The sub-rules (instr_pack.go): texts by set and path, saved after
+	// Texts; then one locked/unlocked, added, moved (its links followed),
+	// removed, or reordered.
+	SubTexts  map[string]map[string]*string `json:"subTexts,omitempty"`
+	SubLock   *SubLockChange                `json:"subLock,omitempty"`
+	SubAdd    *SubChange                    `json:"subAdd,omitempty"`
+	SubMove   *SubChange                    `json:"subMove,omitempty"`
+	SubRemove *SubChange                    `json:"subRemove,omitempty"`
+	SubOrder  *SubOrderChange               `json:"subOrder,omitempty"`
 }
 
 // changeInstructions is change for the instructions alone: it writes them
@@ -870,6 +1026,12 @@ func changeInstructions(f func(l *Library) error) (*Result, error) {
 // SaveInstructions saves the change and writes it into the agents.
 func SaveInstructions(c InstructionsChange) (*Result, error) {
 	return changeInstructions(func(l *Library) error {
+		// what each twin's own text becomes is settled before anything is
+		// written, so a refusal leaves every file as it was
+		drop, err := l.twinExtrasToDrop(c)
+		if err != nil {
+			return err
+		}
 		was := slices.Clone(l.Instructions.Agents)
 		if c.Agents != nil {
 			l.Instructions.Agents = slices.Sorted(slices.Values(c.Agents))
@@ -906,11 +1068,83 @@ func SaveInstructions(c InstructionsChange) (*Result, error) {
 				return err
 			}
 		}
+		// a twin's own text that only repeated the one just set is kept
+		// aside, then taken out (twinExtrasToDrop)
+		if len(drop) > 0 {
+			if l.kept == nil {
+				l.kept = newBackups()
+			}
+			for _, tw := range drop {
+				if err := l.kept.keep(tw, extraPath(tw)); err != nil {
+					return err
+				}
+				if err := writeText(extraPath(tw), ""); err != nil {
+					return err
+				}
+			}
+		}
 		for _, id := range c.Rewrite {
 			l.applied(id).InstrHash = ""
 		}
 		return nil
 	})
+}
+
+// twinExtrasToDrop is, for each agent c sets a text for, which of its
+// twins (agents reading the very same file) not set in c hold a text of
+// their own that may be taken out: only one that is the new text again,
+// in a plain file. A twin with a different text is never taken out
+// unasked: with a new text that isn't empty, the change is refused, so
+// the user merges them or clears the twin's first. A twin's file that is
+// a link (symlink or hard link) is left as it is: emptying it would empty
+// the file it shares too. With the text emptied, a twin's own text that
+// the row stood in for (the agent had none of its own, or the same) goes
+// with it, as the user emptied what they saw; one the row didn't show
+// stays.
+func (l *Library) twinExtrasToDrop(c InstructionsChange) ([]string, error) {
+	var all []*Target
+	var drop []string
+	for _, id := range slices.Sorted(maps.Keys(c.Extra)) {
+		if c.Extra[id] == nil {
+			continue
+		}
+		if err := checkAgent(id); err != nil {
+			return nil, err
+		}
+		if ep := extraPath(id); edit.IsLink(ep) || edit.IsHardLink(ep) {
+			return nil, fmt.Errorf("%s is a link: magpie leaves it as it is rather than overwriting or emptying what it points to", ep)
+		}
+		if all == nil {
+			all = Targets()
+		}
+		want := strings.TrimSpace(strings.ReplaceAll(*c.Extra[id], "\r\n", "\n"))
+		mine := readText(extraPath(id))
+		for _, tw := range l.twinsOf(id, all) {
+			if _, named := c.Extra[tw]; named {
+				continue
+			}
+			p := extraPath(tw)
+			theirs := readText(p)
+			if theirs == "" {
+				continue
+			}
+			linked := edit.IsLink(p) || edit.IsHardLink(p)
+			switch {
+			case theirs == want:
+				if !linked {
+					drop = append(drop, tw)
+				}
+			case want != "":
+				return nil, fmt.Errorf("%s reads the same file as %s and has a different text of its own kept: nothing was changed. Merge the two, or take %s's out first (magpie library instructions extra %s none)", tw, id, tw, tw)
+			case linked:
+				// left as it is: emptying a link empties what it shares
+			case mine == "" || mine == theirs:
+				drop = append(drop, tw)
+			}
+		}
+	}
+	slices.Sort(drop)
+	return slices.Compact(drop), nil
 }
 
 // ImportInstructions moves the user's own instructions out of an agent's
@@ -1048,6 +1282,9 @@ func (l *Library) changeSets(c InstructionsChange) error {
 			return err
 		}
 	}
+	if err := l.changeSubs(c); err != nil {
+		return err
+	}
 	if id := c.Remove; id != "" {
 		switch {
 		case id == defaultSet:
@@ -1060,6 +1297,20 @@ func (l *Library) changeSets(c InstructionsChange) error {
 			if err := writeText(setPath(id), ""); err != nil {
 				return err
 			}
+		}
+		// its sub-rules go with it, kept aside first
+		if s := l.instrSet(id); len(s.Subs) > 0 {
+			if l.kept == nil {
+				l.kept = newBackups()
+			}
+			for _, n := range s.Subs {
+				if err := l.kept.keep("library", subPath(id, n)); err != nil {
+					return err
+				}
+			}
+		}
+		if err := os.RemoveAll(subDir(id)); err != nil {
+			return err
 		}
 		l.Instructions.Sets = slices.DeleteFunc(l.Instructions.Sets, func(s InstrSet) bool { return s.ID == id })
 	}
@@ -1253,6 +1504,9 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		// Claude Code's auto-compaction beside a bili plugin magpie
 		// installed before it kept it on
 		keepBiliCompact()
+		// the router's entry in Codex, as an address or a command, after
+		// a proxy was set or taken out (hubBridged)
+		keepHubBridged()
 		// rtk's folder in Codex's sandbox, for a Codex RTK was switched
 		// on for before magpie gave it one (rtk_codex_roots.go)
 		keepCodexRTKRoot()

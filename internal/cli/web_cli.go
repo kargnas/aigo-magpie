@@ -85,6 +85,7 @@ func webCmd(args []string) error {
 	// behind: a plugin's backend whose host ended stayed <defunct>, and
 	// the plugin took it for still running (swang20201 on X)
 	proc.KeepReaping(context.Background())
+	softMemoryLimit() // a 2 GiB server's daemon, held under its memory (KoiLx0 on X)
 	w, err := gui.StartWeb(addr, version)
 	if err != nil {
 		return err
@@ -171,6 +172,9 @@ func printWeb(w *gui.Web) {
 		carries = "MAGPIE_WEB_KEY"
 	}
 	fmt.Println(muted.Render("  the link carries " + carries + " · gateway " + advertisedURL() + " · Ctrl-C to stop"))
+	if l := netfsLine(); l != "" {
+		fmt.Println(l)
+	}
 }
 
 // lanWarning is said wherever the page is served on the network.
@@ -240,6 +244,7 @@ func serveCmd(args []string) error {
 	}
 	proc.UserPath() // as magpie web's (#3803)
 	proc.KeepReaping(context.Background())
+	softMemoryLimit() // as magpie web's
 	if web == "" {
 		return serve()
 	}

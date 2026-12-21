@@ -41,6 +41,11 @@ const sandboxVar = "MAGPIE_TEST_SANDBOX"
 // nothing of the machine's own (its folders, its registry) is read.
 func Isolated() bool { return os.Getenv(sandboxVar) != "" }
 
+// SystemRoot is where SystemDirs puts the machine's own paths: "" as they
+// are, else the isolated test's home they lie under. What is made from
+// SystemDirs may be kept while it stays the same.
+func SystemRoot() string { return os.Getenv(sandboxVar) }
+
 // SystemDirs are paths of the machine's own, outside any home (Homebrew's
 // /opt/homebrew/bin, /usr/local/bin, an app in /Applications, the
 // registry's PATH), as discovery looks in them: as they are, except in a
@@ -87,7 +92,7 @@ func toolIn(name, goos string, dirs []string) string {
 		}
 		for _, n := range names {
 			p := filepath.Join(d, n)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() && !notTool(name, p) {
 				return p
 			}
 		}
@@ -142,6 +147,15 @@ func bunBin() string {
 	return ""
 }
 
+// pnpmBin is the folder `pnpm add -g` puts programs in when PNPM_HOME says
+// where pnpm lives; "" without it.
+func pnpmBin() string {
+	if d := os.Getenv("PNPM_HOME"); filepath.IsAbs(d) {
+		return d
+	}
+	return ""
+}
+
 // FindTools is every program for the command-line tool name this machine
 // has, in the order FindTool ranks them: each of PATH's folders, then the
 // folders a user's tools are installed in. One program found twice (a
@@ -159,7 +173,7 @@ func FindTools(name string) []string {
 		var found []string
 		seen := map[string]bool{}
 		add := func(p string) {
-			if p == "" {
+			if p == "" || notTool(name, p) {
 				return
 			}
 			key := p

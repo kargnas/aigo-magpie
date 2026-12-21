@@ -28,6 +28,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/helperexe"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
@@ -64,7 +65,10 @@ type message struct {
 	Data    string            `json:"data"`
 	// raw is Data decoded, filled by push so the body reads it without
 	// decoding the same frame a second time. It is never on the wire.
-	raw      []byte
+	raw []byte
+	// kept is the frame buffer raw is in, when chunkFrame took it from
+	// frameBufs: the body that reads raw gives it back. Never on the wire.
+	kept     *[]byte
 	Provider string `json:"provider"`
 	Account  string `json:"account"`
 	Said     string `json:"said"`
@@ -85,6 +89,11 @@ type message struct {
 	// Usage is a "usage" event's request, one the plugin sent its vendor
 	// on its own (magpie.usage in host.js)
 	Usage *OwnCall `json:"usage"`
+	// Done and Total are a "cliProgress" event's bytes: how much of the
+	// CLI a plugin installs it has downloaded, of how much (0 when its
+	// server doesn't say)
+	Done  int64 `json:"done"`
+	Total int64 `json:"total"`
 }
 
 // OwnCall is a request a plugin sent its vendor on its own, outside any
@@ -136,7 +145,8 @@ type call struct {
 	stream      bool
 	cancellable bool // asynchronous I/O of its own, without a stream slot: an aborted call is told to the host
 	mu          sync.Mutex
-	queue       []message
+	queue       []message     // from qhead on: what is queued
+	qhead       int           // the next one pop takes; the slots before it are spent
 	queued      int           // the queued chunks' decoded bytes
 	over        error         // why the call was given up on
 	stopped     bool          // the call is over for good: nothing more is queued
@@ -209,13 +219,22 @@ var (
 	// and maxHeadEntries entries, counted the same on both sides. It keeps a
 	// vendor's unbounded header set from being a free 0-charge line. A head
 	// handed to its caller is the caller's to hold besides.
-	maxHeadBytes       = 64 << 10
-	maxHeadEntries     = 256
-	headEntryCost      = 4 // a name/value pair's JSON punctuation
-	errTooManyCalls    = errors.New("too many plugin calls are in flight; try again shortly")
+	maxHeadBytes   = 64 << 10
+	maxHeadEntries = 256
+	headEntryCost  = 4 // a name/value pair's JSON punctuation
+	// ErrTooManyCalls is returned when magpie's local plugin host cannot admit
+	// another call within streamWait because all local call or stream slots are
+	// occupied (#10946). It is local host capacity, never an upstream provider
+	// failure or overload, and must not contain vendor-overload words.
+	ErrTooManyCalls    = errors.New("magpie local plugin host capacity reached: all plugin call slots are busy")
+	errTooManyCalls    = ErrTooManyCalls
 	errProtocolOverrun = errors.New("the plugin sent more of a reply than the host credited; that request was given up on")
 	errHostGone        = errors.New("the plugin host is gone")
-	errLineTooLong     = errors.New("the plugin host sent a line longer than the host reads")
+	// errHostStopping is a call a host turned away because it was being
+	// stopped: retired while it answered nothing, or ended. Nothing of the
+	// call was written, so it goes to the host that took over (onHost).
+	errHostStopping = errors.New("the plugin host was being replaced when the call came")
+	errLineTooLong  = errors.New("the plugin host sent a line longer than the host reads")
 )
 
 // callLimit is the most calls (streaming, RPC or retiring) the host holds at
@@ -261,11 +280,19 @@ func (c *call) push(m message) bool {
 		// before it is queued, so a flood of empty chunks cannot grow the
 		// queue without spending the window. The frame is decoded once, here,
 		// so the body reads it without decoding the same bytes again.
-		raw, err := base64.StdEncoding.DecodeString(m.Data)
-		if err != nil || len(raw) == 0 || len(raw) > maxFrame {
+		// chunkFrame decoded a frame in host.js's shape as it read it;
+		// another is decoded here. The base64 is not queued beside it.
+		raw := m.raw
+		if raw == nil {
+			var err error
+			if raw, err = base64.StdEncoding.DecodeString(m.Data); err != nil {
+				return c.rejectFrameLocked()
+			}
+		}
+		if len(raw) == 0 || len(raw) > maxFrame {
 			return c.rejectFrameLocked()
 		}
-		m.raw = raw
+		m.raw, m.Data = raw, ""
 		cost = len(raw) + frameOverhead
 	default:
 		// an event the host does not know: refuse it rather than queue it for
@@ -298,17 +325,20 @@ func (c *call) rejectFrameLocked() bool {
 }
 
 // pop takes the next chunk queued for the call; false when none is queued.
+// A queue read empty keeps its array for the next frames: a stream whose
+// reader keeps up queues and pops a frame at a time, and made the array
+// again for each one.
 func (c *call) pop() (message, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.queue) == 0 {
+	if c.qhead == len(c.queue) {
 		return message{}, false
 	}
-	m := c.queue[0]
-	c.queue[0] = message{} // let the chunk's data go with the chunk
-	c.queue = c.queue[1:]
-	if len(c.queue) == 0 {
-		c.queue = nil
+	m := c.queue[c.qhead]
+	c.queue[c.qhead] = message{} // let the chunk's data go with the chunk
+	c.qhead++
+	if c.qhead == len(c.queue) {
+		c.queue, c.qhead = c.queue[:0], 0
 	}
 	c.queued -= len(m.raw)
 	return m, true
@@ -389,7 +419,7 @@ func (c *call) transitionLocked(event callEvent, why error, answer *message) fun
 		if c.state != callDraining && c.over == nil {
 			c.over = why
 		}
-		c.queue, c.queued, c.owed = nil, 0, 0
+		c.queue, c.qhead, c.queued, c.owed = nil, 0, 0, 0
 		if c.terminal == nil && why != nil {
 			m := message{Error: &struct {
 				Message string `json:"message"`
@@ -499,6 +529,13 @@ type host struct {
 	cancel context.CancelFunc
 	// maxLine overrides maxWireLine for this host; tests lower it.
 	maxLine int
+	// stopping is set, under mu, before the child's stdin is closed: admit
+	// takes no call after it. A caller handed the host just before it was
+	// retired idle had its call written to the closed stdin (#9495).
+	// stopCh is closed once when stopping transitions to true so callers
+	// waiting on full call/stream slots wake immediately (#10946).
+	stopping bool
+	stopCh   chan struct{}
 	// failOnce makes the one failure that ends the host run once, whatever
 	// noticed it (the stdout reader or the stdin writer).
 	failOnce sync.Once
@@ -507,8 +544,12 @@ type host struct {
 	// with magpie's now (proxyMoved), zero for a host not started here.
 	proxy   string
 	proxyAt time.Time
-	// addr is the gateway's address the host was told (hostAddr)
-	addr string
+	// addr is the gateway's address the host was told (hostAddr), key
+	// the key (HostKey)
+	addr, key string
+	// started is when its child was started; zero in the tests' fake
+	// hosts (staleWait)
+	started time.Time
 	// output is the child's stdout and stderr, read apart from its Wait,
 	// and waited gives what that Wait said; both are nil in the tests'
 	// fake hosts, which have no child
@@ -517,6 +558,13 @@ type host struct {
 	// tree is the child with what it starts (Output.StartTree), ended
 	// together; nil in the fake hosts
 	tree *proc.Tree
+	// stderrTail keeps the last few stderr lines the child wrote before
+	// quitting, so quitErr can show why it exited instead of bare exit
+	// status 1 (#10291). stderrDone closes once drainStderrTo returns.
+	stderrMu    sync.Mutex
+	stderrTail  []string
+	stderrBytes int
+	stderrDone  chan struct{}
 }
 
 // wait is the child's end: what Wait said, once it has ended and the
@@ -537,7 +585,7 @@ func (h *host) wait() error {
 // after 47 hours as a systemd service). proc.Output waits for the child
 // at once and closes the pipe a moment later, which ends the reader too.
 func (h *host) reap() {
-	h.fail(quitErr(h.wait()))
+	h.fail(h.quitErr(h.wait()))
 	live.Lock()
 	delete(live.hosts, h)
 	live.Unlock()
@@ -593,6 +641,60 @@ func quitErr(err error) error {
 	return fmt.Errorf("the plugin host quit: %v", err)
 }
 
+const (
+	stderrTailLines = 6
+	stderrTailBytes = 1024
+	stderrLineCap   = 300
+	stderrTailWait  = 200 * time.Millisecond
+)
+
+func (h *host) recordStderr(line string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
+	}
+	if len(line) > stderrLineCap {
+		cut := stderrLineCap
+		for cut > 0 && line[cut]&0xc0 == 0x80 {
+			cut--
+		}
+		line = line[:cut] + "…"
+	}
+	h.stderrMu.Lock()
+	h.stderrTail = append(h.stderrTail, line)
+	h.stderrBytes += len(line)
+	for len(h.stderrTail) > stderrTailLines || (len(h.stderrTail) > 1 && h.stderrBytes > stderrTailBytes) {
+		h.stderrBytes -= len(h.stderrTail[0])
+		h.stderrTail = h.stderrTail[1:]
+	}
+	h.stderrMu.Unlock()
+}
+
+func (h *host) stderrSummary() string {
+	if h.stderrDone != nil {
+		// Wait briefly for drainStderrTo to finish reading buffered bytes
+		// after process exit, without stalling if a grandchild holds stderr.
+		select {
+		case <-h.stderrDone:
+		case <-time.After(stderrTailWait):
+		}
+	}
+	h.stderrMu.Lock()
+	defer h.stderrMu.Unlock()
+	if len(h.stderrTail) == 0 {
+		return ""
+	}
+	return strings.Join(h.stderrTail, "; ")
+}
+
+func (h *host) quitErr(err error) error {
+	base := quitErr(err)
+	if tail := h.stderrSummary(); tail != "" {
+		return fmt.Errorf("%w (%s)", base, tail)
+	}
+	return base
+}
+
 // lineLimit is the longest line this host reads from the child.
 func (h *host) lineLimit() int {
 	if h.maxLine > 0 {
@@ -641,6 +743,13 @@ type Loaded struct {
 	Tools []Tool `json:"tools,omitempty"`
 	// Searches are the web search APIs its search hook gives (search.go)
 	Searches []SearchDef `json:"searches,omitempty"`
+	// ReadsSkills says its package.json's magpie.permissions asks for
+	// SkillsRead, and it gives tools: they are told the calling agent's
+	// Library skills (tools.go)
+	ReadsSkills bool `json:"readsSkills,omitempty"`
+	// Files are, for a plugin added by its path, the files of its folder
+	// the host loaded as modules (withFiles in host.js); none is unknown
+	Files []string `json:"files,omitempty"`
 }
 
 // Clash is a provider id more than one plugin signs in to. The host runs
@@ -960,8 +1069,7 @@ var retiring = map[*host]bool{}
 // retire stops h now when it answers no call, else once it has answered
 // them (retireWait at most), in the background.
 func (h *host) retire() {
-	if !h.busy() {
-		h.stop()
+	if h.stopIfIdle() {
 		return
 	}
 	hostMu.Lock()
@@ -974,7 +1082,10 @@ func (h *host) retire() {
 			hostMu.Unlock()
 		}()
 		end := time.Now().Add(retireWait)
-		for h.busy() && time.Now().Before(end) {
+		for time.Now().Before(end) {
+			if h.stopIfIdle() {
+				return
+			}
 			select {
 			case <-h.dead:
 				return
@@ -985,10 +1096,30 @@ func (h *host) retire() {
 	}()
 }
 
-// busy is whether h is answering a call: a slot is held by every live or
-// retiring call, so this counts a call whose body is still draining too.
-func (h *host) busy() bool {
-	return len(h.slots) > 0
+// stopIfIdle stops h when it answers no call. A slot is held by every live
+// or retiring call, so a call whose body is still draining counts too. The
+// check and the stop are one step under h.mu, where admit takes a slot: a
+// call admitted after it was found idle is never written to a closed stdin.
+func (h *host) markStopping() {
+	if !h.stopping {
+		h.stopping = true
+		if h.stopCh != nil {
+			close(h.stopCh)
+		}
+	}
+}
+
+func (h *host) stopIfIdle() bool {
+	h.mu.Lock()
+	idle := len(h.slots) == 0
+	if idle {
+		h.markStopping()
+	}
+	h.mu.Unlock()
+	if idle {
+		h.stop()
+	}
+	return idle
 }
 
 // Running is whether a host is up.
@@ -1015,6 +1146,16 @@ func Warm(ctx context.Context) error {
 	return err
 }
 
+// gone is why the host ended: what failed it (the child's exit, with its
+// stderr's tail), or errHostGone. Only for a caller that has seen h.dead
+// closed: fail sets h.err before it closes dead, and never again after.
+func (h *host) gone() error {
+	if h.err != nil {
+		return h.err
+	}
+	return errHostGone
+}
+
 func (h *host) alive() bool {
 	select {
 	case <-h.dead:
@@ -1027,13 +1168,18 @@ func (h *host) alive() bool {
 // stopWait is how long a stopped host has to finish its calls; while it
 // is renewing a sign-in it has up to stopRenewing in all, since a vendor
 // that rotates its refresh token has already spent the old one, and the
-// account is signed out unless the new one is saved.
+// account is signed out unless the new one is saved. A renewal a plugin
+// makes in a request under client.auth.lock counts too (host.js'
+// tellRenewing).
 var (
 	stopWait     = 2 * time.Second
 	stopRenewing = 15 * time.Second
 )
 
 func (h *host) stop() {
+	h.mu.Lock()
+	h.markStopping()
+	h.mu.Unlock()
 	h.in.Close()
 	start := time.Now()
 	wait := time.NewTimer(stopWait)
@@ -1112,9 +1258,18 @@ func get(ctx context.Context) (*host, error) {
 // getLocked requires hostMu. Gateway hooks bound both the lock wait and
 // startup with their request-hook budget.
 func getLocked(ctx context.Context) (*host, error) {
-	if hostStale.Swap(false) && current != nil {
-		go current.retire()
-		current = nil
+	if current == nil {
+		hostStale.Store(false)
+	} else if hostStale.Load() {
+		if wait := staleWait(current); wait > 0 {
+			// the plugins keep changing: this host goes on until it has
+			// lived its wait (staleWait), then the change is taken
+			staleLater(wait)
+		} else if hostStale.Swap(false) {
+			staleRetired(current)
+			go current.retire()
+			current = nil
+		}
 	}
 	if current != nil && current.alive() && current.proxyMoved() {
 		go current.retire()
@@ -1129,6 +1284,97 @@ func getLocked(ctx context.Context) (*host, error) {
 	}
 	current = h
 	return h, nil
+}
+
+// stale counts the hosts in a row a change to the plugins replaced
+// young (staleRetired), and holds the timer that takes a change once the
+// host has lived its wait (staleLater). Under hostMu.
+var stale struct {
+	n     int
+	timer *time.Timer
+}
+
+// staleYoung is how long after its wait a host must have lived for its
+// replacement not to count as one more in a row; staleFloor is the first
+// wait, from the third host in a row on, doubled each one after, up to
+// staleCap. A var for the tests.
+var (
+	staleYoung = 15 * time.Second
+	staleFloor = 5 * time.Second
+	staleCap   = 5 * time.Minute
+)
+
+// staleNeed is how long a host must live before a change to the plugins
+// replaces it, after n hosts in a row replaced young: none for the first
+// two, so an edit to a plugin is taken at once.
+func staleNeed(n int) time.Duration {
+	if n < 2 {
+		return 0
+	}
+	d := staleFloor
+	for i := 2; i < n && d < staleCap; i++ {
+		d *= 2
+	}
+	return min(d, staleCap)
+}
+
+// staleWait is how much longer h goes on before a change to the plugins
+// replaces it. A plugin that writes into its own files as it starts, or
+// anything else that changes them each time the host starts, had a new
+// host started every few seconds for as long as magpie ran, every other
+// plugin with it (lzyleo on Discord). A host not started here (the
+// tests' fakes) has none.
+func staleWait(h *host) time.Duration {
+	if h.started.IsZero() {
+		return 0
+	}
+	return staleNeed(stale.n) - time.Since(h.started)
+}
+
+// staleRetired counts h, replaced by a change to the plugins.
+func staleRetired(h *host) {
+	if !h.started.IsZero() && time.Since(h.started) < staleNeed(stale.n)+staleYoung {
+		stale.n++
+	} else {
+		stale.n = 0
+	}
+	if stale.timer != nil {
+		stale.timer.Stop()
+		stale.timer = nil
+	}
+}
+
+// staleLater takes the change to the plugins once wait has passed, the
+// host asked for again then.
+func staleLater(wait time.Duration) {
+	if stale.timer != nil {
+		return
+	}
+	log.Printf("plugin: the plugins keep changing (%d hosts in a row); the next host starts in %s", stale.n, wait.Round(time.Second))
+	var t *time.Timer
+	t = time.AfterFunc(wait, func() {
+		hostMu.Lock()
+		mine := stale.timer == t
+		if mine {
+			stale.timer = nil
+		}
+		hostMu.Unlock()
+		if mine {
+			changed()
+		}
+	})
+	stale.timer = t
+}
+
+// staleStop forgets the hosts replaced in a row, and the change waiting.
+func staleStop() {
+	hostMu.Lock()
+	if stale.timer != nil {
+		stale.timer.Stop()
+		stale.timer = nil
+	}
+	stale.n = 0
+	hostMu.Unlock()
 }
 
 func start(ctx context.Context) (*host, error) {
@@ -1226,10 +1472,12 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 			}
 		}()
 	}
+	// what the host is about to load from, for noteFiles to rebase on
+	seen, seenParts := seenStampParts()
 	// the host outlives the request that started it
 	proxy := hostProxy(env()) // what bunCommand gives it
 	cmd := bunCommand(context.Background(), bun, settings.Dir(), "run", "--preload", opens, js)
-	addr := hostAddr(cmd.Env)
+	addr, key := hostAddr(cmd.Env), HostKey()
 	log.Printf("plugin: host starts with %s", netLine(cmd.Env))
 	cmd.Env = hostEnv(cmd.Env)
 	in, err := cmd.StdinPipe()
@@ -1261,26 +1509,31 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	hctx, hcancel := context.WithCancel(context.Background())
 	h := &host{
 		cmd: cmd, in: in,
-		calls:    map[int64]*call{},
-		dead:     make(chan struct{}),
-		slots:    make(chan struct{}, callLimit()),
-		streams:  make(chan struct{}, streamLimit()),
-		out:      make(chan writeReq, callLimit()),
-		ctrl:     map[int64]*ctrl{},
-		ctrlWake: make(chan struct{}, 1),
-		ctx:      hctx,
-		cancel:   hcancel,
-		proxy:    proxy,
-		proxyAt:  time.Now(),
-		addr:     addr,
-		output:   output,
-		waited:   waited,
-		tree:     tree,
+		calls:      map[int64]*call{},
+		dead:       make(chan struct{}),
+		stopCh:     make(chan struct{}),
+		slots:      make(chan struct{}, callLimit()),
+		streams:    make(chan struct{}, streamLimit()),
+		out:        make(chan writeReq, callLimit()),
+		ctrl:       map[int64]*ctrl{},
+		ctrlWake:   make(chan struct{}, 1),
+		ctx:        hctx,
+		cancel:     hcancel,
+		proxy:      proxy,
+		proxyAt:    time.Now(),
+		started:    time.Now(),
+		addr:       addr,
+		key:        key,
+		output:     output,
+		waited:     waited,
+		tree:       tree,
+		stderrDone: make(chan struct{}),
 	}
 	live.hosts[h] = true
 	live.Unlock()
 	go func() {
-		drainStderr(output.Err)
+		defer close(h.stderrDone)
+		drainStderrTo(output.Err, h.recordStderr)
 		output.ErrRead()
 	}()
 
@@ -1297,6 +1550,8 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		Target  string         `json:"target"`
 		Options map[string]any `json:"options,omitempty"`
 		Gateway string         `json:"gateway,omitempty"`
+		// Path asks the host which of its files it loaded (Loaded.Files)
+		Path bool `json:"path,omitempty"`
 	}
 	var items []item
 	var held []Loaded
@@ -1314,7 +1569,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 			held = append(held, Loaded{Spec: e.Spec, Error: why})
 			continue
 		}
-		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options), Gateway(Target(e.Spec))})
+		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options), Gateway(Target(e.Spec)), IsPath(e.Spec)})
 	}
 	var res struct {
 		Plugins []Loaded `json:"plugins"`
@@ -1339,7 +1594,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"listMillis":    pluginListWait.Milliseconds(),
 		"lineMax":       h.lineLimit(),
 		"heavy": map[string]any{
-			"mb":          heavyMB,
+			"mb":          heavyBound(),
 			"afterMillis": heavyAfter.Milliseconds(),
 			"everyMillis": heavyEvery.Milliseconds(),
 		},
@@ -1351,6 +1606,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	}
 	res.Plugins = append(res.Plugins, held...)
 	h.loaded = res.Plugins
+	noteFiles(res.Plugins, seen, seenParts, h.started)
 	noteLoaded(res.Plugins)
 	noteHanded(opts)
 	noteTools(res.Plugins)
@@ -1434,6 +1690,27 @@ var (
 	heavyEvery = time.Minute
 )
 
+// heavyBound is the host's memory bound, in MiB: heavyMB, or half of what
+// magpie's processes may use when that is less (a container's limit,
+// proc.MemLimit), heavyFloorMB at least. heavyMB alone is the whole of a
+// 512 MiB container, so a host growing in one was ended by the kernel's
+// OOM killer, magpie with it, before it was ever replaced (precis1onz on
+// X). Half leaves the other half to magpie and the Claude Code it runs.
+func heavyBound() int {
+	limit, _ := heavyMemLimit()
+	if limit <= 0 {
+		return heavyMB
+	}
+	return min(heavyMB, max(int(limit>>21), heavyFloorMB))
+}
+
+// heavyFloorMB is the least heavyBound gives: a host with a few plugins
+// holds ~60 MiB before its first request.
+const heavyFloorMB = 128
+
+// heavyMemLimit is what heavyBound reads the limit from; a var for tests.
+var heavyMemLimit = proc.MemLimit
+
 // recycle replaces h, when it is still the host calls go to, as a plugin
 // update does (Restart): the calls h is answering finish on it, and the
 // next call starts a new host. recycles counts the hosts it replaced.
@@ -1456,10 +1733,18 @@ var recycles atomic.Int64
 // stops the scanner; the rest is read and dropped, so the child is never left
 // blocked on a pipe nobody reads, and the log says from where.
 func drainStderr(r io.Reader) {
+	drainStderrTo(r, nil)
+}
+
+func drainStderrTo(r io.Reader, onLine func(string)) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
-		log.Printf("plugin: %s", sc.Text())
+		line := sc.Text()
+		log.Printf("plugin: %s", line)
+		if onLine != nil {
+			onLine(line)
+		}
 	}
 	if errors.Is(sc.Err(), bufio.ErrTooLong) {
 		log.Printf("plugin: a stderr line over 4 MiB; the plugin's stderr is dropped from here on")
@@ -1479,10 +1764,16 @@ func (h *host) read(out io.Reader) {
 	for {
 		line, err := readLine(r, h.lineLimit())
 		if len(line) > 0 {
+			// a line that isn't a chunk frame is unmarshalled into a message
+			// of its own: one the frames share would be on the heap, made
+			// again for every frame
 			if m, ok := chunkFrame(line); ok {
 				h.dispatch(m)
-			} else if json.Unmarshal(line, &m) == nil {
-				h.dispatch(m)
+			} else {
+				var j message
+				if json.Unmarshal(line, &j) == nil {
+					h.dispatch(j)
+				}
 			}
 		}
 		if errors.Is(err, errLineTooLong) {
@@ -1498,7 +1789,7 @@ func (h *host) read(out io.Reader) {
 	if h.output != nil {
 		h.output.OutRead()
 	}
-	h.fail(quitErr(h.wait()))
+	h.fail(h.quitErr(h.wait()))
 }
 
 var (
@@ -1512,6 +1803,11 @@ var (
 // and encoding/json scanned every base64 byte of each, several times what
 // decoding them costs. Any other line is not one, and is unmarshalled; push
 // checks the data is base64 of a frame's size either way.
+//
+// The frame's bytes are decoded from line itself into a slice of exactly
+// their size: that slice is the one allocation a frame costs. Its base64
+// is never copied into a string, and data that doesn't decode is left to
+// encoding/json, which push refuses as before.
 func chunkFrame(line []byte) (message, bool) {
 	line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
 	rest, ok := bytes.CutPrefix(line, chunkHead)
@@ -1537,16 +1833,87 @@ func chunkFrame(line []byte) (message, bool) {
 	if !ok || bytes.IndexByte(data, '"') >= 0 || bytes.IndexByte(data, '\\') >= 0 {
 		return message{}, false
 	}
-	return message{ID: id, Event: "chunk", Data: string(data)}, true
+	kept := frameBuf(decodedLen(data))
+	n, err := base64.StdEncoding.Decode(*kept, data)
+	if err != nil {
+		freeFrameBuf(kept)
+		return message{}, false
+	}
+	return message{ID: id, Event: "chunk", raw: (*kept)[:n], kept: kept}, true
+}
+
+// frameBufs hold the buffers frames are decoded into, by size: class i
+// holds buffers of 512<<i bytes, up to maxFrame. A body gives a frame's
+// buffer back once it has copied every byte out, so a stream reads its
+// frames through a few buffers instead of allocating one a frame. A
+// buffer waits in a pool only until the GC after next, like any
+// sync.Pool's.
+var frameBufs [frameClasses]sync.Pool
+
+const (
+	frameSmallest = 512
+	frameClasses  = 8 // 512 B … 64 KiB
+)
+
+// frameBuf is a buffer of n bytes from the smallest class that holds n.
+// A frame past maxFrame, which push refuses, gets a buffer of its own.
+func frameBuf(n int) *[]byte {
+	if n > frameSmallest<<(frameClasses-1) {
+		b := make([]byte, n)
+		return &b
+	}
+	c := 0
+	for frameSmallest<<c < n {
+		c++
+	}
+	if p, _ := frameBufs[c].Get().(*[]byte); p != nil {
+		*p = (*p)[:n]
+		return p
+	}
+	b := make([]byte, n, frameSmallest<<c)
+	return &b
+}
+
+// freeFrameBuf gives a buffer frameBuf made back to its class. Only the
+// one reader of its bytes calls it, once it is done with them.
+func freeFrameBuf(p *[]byte) {
+	c := 0
+	for c < frameClasses && frameSmallest<<c != cap(*p) {
+		c++
+	}
+	if c < frameClasses {
+		frameBufs[c].Put(p)
+	}
+}
+
+// decodedLen is how many bytes padded base64 data decodes to, its padding
+// counted out: DecodedLen's two more would put a 64 KiB frame a page
+// past 64 KiB. Data that turns out shorter only leaves the slice longer.
+func decodedLen(data []byte) int {
+	n := base64.StdEncoding.DecodedLen(len(data))
+	if len(data)%4 == 0 {
+		for i := len(data) - 1; i >= len(data)-2 && i >= 0 && data[i] == '='; i-- {
+			n--
+		}
+	}
+	return n
 }
 
 // readLine reads one '\n'-terminated line, at most max bytes, so a child that
 // never ends a line cannot make the host allocate without bound. It is
-// errLineTooLong once max is passed.
+// errLineTooLong once max is passed. A line that fits in r's buffer, every
+// chunk frame host.js writes, is that buffer, not a copy: it is good until
+// r's next read, and its reader copies out what it keeps.
 func readLine(r *bufio.Reader, max int) ([]byte, error) {
 	var line []byte
 	for {
 		part, err := r.ReadSlice('\n')
+		if line == nil && !errors.Is(err, bufio.ErrBufferFull) {
+			if len(part) > max {
+				return nil, errLineTooLong
+			}
+			return part, err
+		}
 		if len(line)+len(part) > max {
 			return nil, errLineTooLong
 		}
@@ -1558,50 +1925,13 @@ func readLine(r *bufio.Reader, max int) ([]byte, error) {
 	}
 }
 
+// dispatch hands a message from the child to its call, or to the host when
+// it is the host's own (ID 0). Neither the host's events nor an answer is
+// in a frame's path: what they keep of m is taken in their own functions
+// and branches, so a frame's message stays off the heap.
 func (h *host) dispatch(m message) {
 	if m.ID == 0 {
-		switch m.Event {
-		case "auth":
-			if m.Again {
-				savedAgain(m.Provider, m.Account)
-			} else {
-				addedOrRemoved(m.Provider, m.Account)
-			}
-		case "recovered":
-			// the host read plugin-auth.json from its last good
-			// generation (#1505): the GUI says so
-			lastgood.Noted(AuthPath(), m.Said)
-		case "renewing":
-			h.renewing.Store(int32(m.Count))
-		case "signIn":
-			onSignInMu.Lock()
-			f := onSignIn
-			onSignInMu.Unlock()
-			if f != nil {
-				// counted, so Told waits for it: it writes the
-				// account's lapse into logins.json (#1935)
-				tell(func() { f(m.Provider, m.Account, m.Said) })
-			}
-		case "load":
-			noteLoads(m.Provider, m.Account, m.Loads, time.Now())
-		case "tag":
-			noteTags(m.Provider, m.Tags)
-		case "usage":
-			onUsageMu.Lock()
-			f := onUsage
-			onUsageMu.Unlock()
-			if f != nil && m.Usage != nil && m.Provider != "" {
-				u := *m.Usage
-				tell(func() { f(m.Provider, m.Account, u) })
-			}
-		case "toast":
-			log.Printf("plugin: %s %s", m.Title, m.Message)
-		case "log":
-			log.Printf("plugin [%s]: %s", m.Level, m.Message)
-		case "heavy":
-			log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
-			go h.recycle()
-		}
+		h.hostEvent(m)
 		return
 	}
 	h.mu.Lock()
@@ -1616,7 +1946,56 @@ func (h *host) dispatch(m message) {
 		}
 		return
 	}
-	c.transition(callAnswered, nil, &m)
+	answer := m
+	c.transition(callAnswered, nil, &answer)
+}
+
+// hostEvent is a message the host sends of its own, not a call's.
+func (h *host) hostEvent(m message) {
+	switch m.Event {
+	case "auth":
+		if m.Again {
+			savedAgain(m.Provider, m.Account)
+		} else {
+			addedOrRemoved(m.Provider, m.Account)
+		}
+	case "recovered":
+		// the host read plugin-auth.json from its last good
+		// generation (#1505): the GUI says so
+		lastgood.Noted(AuthPath(), m.Said)
+	case "renewing":
+		h.renewing.Store(int32(m.Count))
+	case "signIn":
+		onSignInMu.Lock()
+		f := onSignIn
+		onSignInMu.Unlock()
+		if f != nil {
+			// counted, so Told waits for it: it writes the
+			// account's lapse into logins.json (#1935)
+			tell(func() { f(m.Provider, m.Account, m.Said) })
+		}
+	case "load":
+		noteLoads(m.Provider, m.Account, m.Loads, time.Now())
+	case "tag":
+		noteTags(m.Provider, m.Tags)
+	case "usage":
+		onUsageMu.Lock()
+		f := onUsage
+		onUsageMu.Unlock()
+		if f != nil && m.Usage != nil && m.Provider != "" {
+			u := *m.Usage
+			tell(func() { f(m.Provider, m.Account, u) })
+		}
+	case "cliProgress":
+		toldCLIProgress(m.Provider, m.Done, m.Total)
+	case "toast":
+		log.Printf("plugin: %s %s", m.Title, m.Message)
+	case "log":
+		log.Printf("plugin [%s]: %s", m.Level, m.Message)
+	case "heavy":
+		log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
+		go h.recycle()
+	}
 }
 
 // enqueue hands one message to the writer goroutine. It waits only for room in
@@ -1648,6 +2027,17 @@ func (h *host) enqueueOwned(ctx context.Context, v any, done chan error, c *call
 	return h.enqueueLine(ctx, append(b, '\n'), done, c, state)
 }
 
+// creditLine is the credit of n bytes to call id, as the line the host
+// reads, byte for byte what json.Marshal wrote of it. A stream gives one
+// every quarter window it reads, and json.Marshal took two maps and a
+// dozen allocations a credit; this is one, the line itself.
+func creditLine(id int64, n int) []byte {
+	b := make([]byte, 0, len(`{"method":"credit","params":{"id":,"n":}}`)+2*20+1)
+	b = strconv.AppendInt(append(b, `{"method":"credit","params":{"id":`...), id, 10)
+	b = strconv.AppendInt(append(b, `,"n":`...), int64(n), 10)
+	return append(b, "}}\n"...)
+}
+
 // fetchLine is Fetch's call id for r, as the line the host reads, byte
 // for byte what json.Marshal wrote of it: its body in base64, written
 // once into a line made for it. json.Marshal grew its buffer to the
@@ -1675,6 +2065,123 @@ func fetchLine(id int64, r FetchRequest) ([]byte, error) {
 	return append(b, tail...), nil
 }
 
+// callLine is the line of call id: params marshalled with it, or, when
+// they were built as a line's already (paramsBuf), the call's head
+// written into the room left before them, the body not copied again.
+func callLine(id int64, method string, params any) ([]byte, error) {
+	p, ok := params.(lineParams)
+	if !ok {
+		b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+		return append(b, '\n'), err
+	}
+	m, err := json.Marshal(method)
+	if err != nil {
+		return nil, err
+	}
+	var at [lineHead]byte
+	head := strconv.AppendInt(append(at[:0], `{"id":`...), id, 10)
+	head = append(append(head, `,"method":`...), m...)
+	head = append(head, `,"params":`...)
+	if len(head) > lineHead {
+		return slices.Concat(head, p.b[lineHead:], []byte("}\n")), nil
+	}
+	start := lineHead - len(head)
+	copy(p.b[start:], head)
+	return append(p.b, "}\n"...)[start:], nil
+}
+
+// lineHead is the room a paramsBuf leaves before its params for a call's
+// head: {"id":…,"method":"gatewayRequest","params": fits in it.
+const lineHead = 64
+
+// lineParams is a call's params object as JSON, compacted, after
+// lineHead bytes of room for the head of the line it goes in.
+type lineParams struct{ b []byte }
+
+// paramsBuf builds a call's params with raw JSON values written straight
+// into the line they go in, compacted: json.Marshal took a RawMessage
+// through a buffer grown to it twice over, copied it out, and once more
+// for the line's newline, so a hook's request and reply were some five
+// times their size on every request a gateway hook saw.
+type paramsBuf struct{ b []byte }
+
+// newParams is a paramsBuf with room for size bytes of raw values.
+func newParams(size int) *paramsBuf {
+	b := make([]byte, lineHead+1, lineHead+size+512)
+	b[lineHead] = '{'
+	return &paramsBuf{b: b}
+}
+
+// raw puts key's value v in, compacted, as json.Marshal puts a
+// RawMessage (a nil one is null). It says false, and puts nothing in,
+// when v isn't JSON.
+func (p *paramsBuf) raw(key string, v []byte) bool {
+	if v == nil {
+		v = []byte("null")
+	}
+	mark := len(p.b)
+	p.b = append(append(append(p.b, '"'), key...), `":`...)
+	buf := bytes.NewBuffer(p.b)
+	if json.Compact(buf, v) != nil {
+		p.b = p.b[:mark]
+		return false
+	}
+	p.b = append(escapeSeps(buf.Bytes(), mark), ',')
+	return true
+}
+
+// escapeSeps writes each U+2028 and U+2029 in b[from:] as \u2028 and
+// \u2029, as json.Marshal does, so no reader of the host's lines takes
+// either for the end of one. It moves the bytes after each one along in
+// place, from the end, and copies nothing when there are none.
+func escapeSeps(b []byte, from int) []byte {
+	n := bytes.Count(b[from:], lineSep) + bytes.Count(b[from:], paraSep)
+	if n == 0 {
+		return b
+	}
+	r := len(b)
+	b = slices.Grow(b, 3*n)[:r+3*n]
+	w := len(b)
+	for n > 0 {
+		i := from + bytes.LastIndex(b[from:r], lineSep[:2])
+		if b[i+2] != lineSep[2] && b[i+2] != paraSep[2] {
+			// another character with these two bytes: keep looking before it
+			k := r - i
+			copy(b[w-k:w], b[i:r])
+			w, r = w-k, i
+			continue
+		}
+		last := b[i+2]
+		k := r - (i + 3)
+		copy(b[w-k:w], b[i+3:r])
+		w -= k + 6
+		copy(b[w:], `\u2028`)
+		if last == paraSep[2] {
+			b[w+5] = '9'
+		}
+		r = i
+		n--
+	}
+	return b
+}
+
+var lineSep, paraSep = []byte("\u2028"), []byte("\u2029")
+
+// with is the params: what raw put in, then small's members.
+func (p *paramsBuf) with(small map[string]any) (lineParams, error) {
+	rest, err := json.Marshal(small)
+	if err != nil {
+		return lineParams{}, err
+	}
+	if len(rest) == 2 { // {}
+		if p.b[len(p.b)-1] == ',' {
+			p.b = p.b[:len(p.b)-1]
+		}
+		return lineParams{append(p.b, '}')}, nil
+	}
+	return lineParams{append(p.b, rest[1:]...)}, nil
+}
+
 // enqueueLine is enqueueOwned for a call already a line.
 func (h *host) enqueueLine(ctx context.Context, line []byte, done chan error, c *call, state callState) error {
 	req := writeReq{b: line, done: done}
@@ -1682,7 +2189,7 @@ func (h *host) enqueueLine(ctx context.Context, line []byte, done chan error, c 
 		h.mu.Lock()
 		if !h.alive() {
 			h.mu.Unlock()
-			return errHostGone
+			return h.gone()
 		}
 		if err := ctx.Err(); err != nil {
 			h.mu.Unlock()
@@ -1714,7 +2221,7 @@ func (h *host) enqueueLine(ctx context.Context, line []byte, done chan error, c 
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-h.dead:
-			return errHostGone
+			return h.gone()
 		}
 	}
 }
@@ -1740,7 +2247,7 @@ func (h *host) writerLoop() {
 			h.tookWrite()
 			if !h.alive() {
 				if req.done != nil {
-					req.done <- errHostGone
+					req.done <- h.gone()
 				}
 				return
 			}
@@ -1875,7 +2382,7 @@ func (h *host) pumpCtrl() {
 			ct.c.transition(callAbortWritten, nil, nil)
 		}
 		if ct.credit > 0 {
-			_ = h.enqueueOwned(h.ctx, map[string]any{"method": "credit", "params": map[string]any{"id": ct.c.id, "n": ct.credit}}, nil, ct.c, callActive)
+			_ = h.enqueueLine(h.ctx, creditLine(ct.c.id, ct.credit), nil, ct.c, callActive)
 		}
 	}
 }
@@ -1905,38 +2412,106 @@ func (h *host) begin(stream bool) (int64, *call, error) {
 	return h.admit(stream)
 }
 
-// beginStream is begin for a fetch: while the budget's windows are all held
-// it waits for one to come free, for streamWait at most and only while ctx
-// lives, rather than failing a request that would have run a moment later.
-// The wait is outside h.mu, which the call that frees a window takes.
+// beginStream is begin for a fetch: while the budget's stream windows or total
+// call slots are all held it waits for them to come free, for streamWait at
+// most and only while ctx lives, rather than failing a request that would have
+// run a moment later (#3890, #10946). The wait is outside h.mu.
 func (h *host) beginStream(ctx context.Context) (int64, *call, error) {
-	select {
-	case h.streams <- struct{}{}:
-	default:
-		t := time.NewTimer(streamWait)
-		defer t.Stop()
-		select {
-		case h.streams <- struct{}{}:
-		case <-ctx.Done():
-			return 0, nil, context.Cause(ctx)
-		case <-h.dead:
-			return 0, nil, errHostGone
-		case <-t.C:
-			return 0, nil, errTooManyCalls
-		}
-	}
-	return h.admit(true)
+	return h.beginWait(ctx, true)
 }
 
-// admit registers a call whose stream window, if it is a stream, is taken.
-func (h *host) admit(stream bool) (int64, *call, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.alive() {
+// beginWait waits up to streamWait for a stream window (when stream is true)
+// and a call slot, honoring ctx cancellation, host death, and host stopping,
+// then registers the call under h.mu.
+func (h *host) beginWait(ctx context.Context, stream bool) (int64, *call, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, context.Cause(ctx)
+	}
+	var (
+		t        *time.Timer
+		deadline <-chan time.Time
+	)
+	waitFor := func(ch chan struct{}) error {
+		select {
+		case ch <- struct{}{}:
+			return nil
+		default:
+		}
+		if t == nil {
+			t = time.NewTimer(streamWait)
+			deadline = t.C
+		}
+		select {
+		case ch <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-h.dead:
+			return h.gone()
+		case <-h.stopCh:
+			return errHostStopping
+		case <-deadline:
+			return ErrTooManyCalls
+		}
+	}
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
+	if stream {
+		if err := waitFor(h.streams); err != nil {
+			return 0, nil, err
+		}
+	}
+	if err := waitFor(h.slots); err != nil {
 		if stream {
 			<-h.streams
 		}
-		return 0, nil, errHostGone
+		return 0, nil, err
+	}
+	return h.register(stream)
+}
+
+// register records a call whose call slot (and stream window, if stream) is
+// already held.
+func (h *host) register(stream bool) (int64, *call, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopping || !h.alive() {
+		<-h.slots
+		if stream {
+			<-h.streams
+		}
+		if h.stopping {
+			return 0, nil, errHostStopping
+		}
+		return 0, nil, h.gone()
+	}
+	c := &call{done: make(chan message, 1), stream: stream, wake: make(chan struct{}, 1), state: callSending}
+	if stream {
+		c.window = streamWindow
+	}
+	h.next++
+	id := h.next
+	c.h, c.id = h, id
+	h.calls[id] = c
+	return id, c, nil
+}
+
+// admit registers a call whose stream window, if it is a stream, is taken,
+// failing immediately with ErrTooManyCalls when all call slots are occupied.
+func (h *host) admit(stream bool) (int64, *call, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopping || !h.alive() {
+		if stream {
+			<-h.streams
+		}
+		if h.stopping {
+			return 0, nil, errHostStopping
+		}
+		return 0, nil, h.gone()
 	}
 	c := &call{done: make(chan message, 1), stream: stream, wake: make(chan struct{}, 1), state: callSending}
 	if stream {
@@ -1948,7 +2523,7 @@ func (h *host) admit(stream bool) (int64, *call, error) {
 		if stream {
 			<-h.streams
 		}
-		return 0, nil, errTooManyCalls
+		return 0, nil, ErrTooManyCalls
 	}
 	h.next++
 	id := h.next
@@ -1968,7 +2543,7 @@ func (h *host) releaseSlot(c *call) {
 
 // call asks the host method with params and reads its answer into out.
 func (h *host) call(ctx context.Context, method string, params, out any) error {
-	id, c, err := h.begin(false)
+	id, c, err := h.beginWait(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -1982,7 +2557,11 @@ func (h *host) call(ctx context.Context, method string, params, out any) error {
 	// interrupt its own load.
 	c.cancellable = method != "init"
 	c.mu.Unlock()
-	if err := h.enqueueCall(ctx, map[string]any{"id": id, "method": method, "params": params}, nil, c); err != nil {
+	line, err := callLine(id, method, params)
+	if err == nil {
+		err = h.enqueueLine(ctx, line, nil, c, callSending)
+	}
+	if err != nil {
 		c.settle(err)
 		return err
 	}
@@ -2013,7 +2592,7 @@ func (h *host) call(ctx context.Context, method string, params, out any) error {
 			}
 			return nil
 		}
-		return errHostGone
+		return h.gone()
 	}
 }
 
@@ -2034,19 +2613,41 @@ func callWithTimeout(ctx context.Context, method string, params, out any, timeou
 	if timeout > 0 {
 		startup = context.WithoutCancel(ctx)
 	}
-	h, err := get(startup)
-	if err != nil {
-		return err
+	return onHost(func() (*host, error) { return get(startup) }, func(h *host) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx := ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		return h.call(ctx, method, params, out)
+	})
+}
+
+// onHost runs do on the host get hands out, and on the next one get hands
+// out when that host was being stopped before do's call was admitted
+// (errHostStopping): a plugin update, a heavy host replaced (recycle) or a
+// moved proxy retires the host between get and the call, and nothing of
+// the call was sent, so the host that took over answers it. The same host
+// handed out again is not asked again.
+func onHost(get func() (*host, error), do func(*host) error) error {
+	var last *host
+	for {
+		h, err := get()
+		if err != nil {
+			return err
+		}
+		if h == last {
+			return errHostStopping
+		}
+		last = h
+		if err := do(h); !errors.Is(err, errHostStopping) {
+			return err
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	return h.call(ctx, method, params, out)
 }
 
 // Plugins is how each plugin fared when the host loaded it, starting the
@@ -2161,6 +2762,11 @@ func (h *host) proxyMoved() bool {
 		log.Printf("plugin: the gateway moved, from %s to %s; a new host takes over", h.addr, a)
 		return true
 	}
+	// a key asked of this computer's apps, or no longer (HostKey)
+	if !h.started.IsZero() && HostKey() != h.key {
+		log.Printf("plugin: the gateway's key here changed; a new host takes over")
+		return true
+	}
 	return false
 }
 
@@ -2224,6 +2830,11 @@ func hostAddr(env []string) string {
 	return a
 }
 
+// HostKey is the key a host is told, as MAGPIE_KEY, for its calls to the
+// gateway on this computer: "" while the gateway takes any key here. The
+// gateway sets it (gateway.OwnKey), which this package can't import.
+var HostKey = func() string { return "" }
+
 // hostEnv is env for the host, MAGPIE_ADDR the gateway's (hostAddr), its
 // *_PROXY named MAGPIE_*_PROXY: Bun
 // reads *_PROXY once and puts every fetch through them, so a provider set
@@ -2241,20 +2852,42 @@ func hostEnv(env []string) []string {
 			out = append(out, "MAGPIE_"+k+"="+v)
 		case "MAGPIE_ADDR":
 			// an empty one is Settings' (hostAddr)
-		case "MAGPIE_EXE":
+		case "MAGPIE_EXE", "MAGPIE_HELPER_EXE", "MAGPIE_LOCAL_KEY":
 			// this magpie's own, below
 		default:
 			out = append(out, e)
 		}
 	}
 	out = append(out, "MAGPIE_ADDR="+addr)
+	// the key a plugin's own calls to the gateway send (MAGPIE_KEY, as
+	// page-usage-board's and page-account-map's servers read it), while
+	// one is asked of this computer's apps too; a key of the user's own
+	// in env stays
+	if k := HostKey(); k != "" && !slices.ContainsFunc(out, func(e string) bool { return strings.HasPrefix(e, "MAGPIE_KEY=") && e != "MAGPIE_KEY=" }) {
+		out = append(out, "MAGPIE_KEY="+k)
+	}
+	// and the local key alone, whatever MAGPIE_KEY is, which opens.js puts
+	// on every call to the gateway a plugin's program makes with no key of
+	// its own or the bare token, as most read MAGPIE_ADDR only (#10253)
+	if k := HostKey(); k != "" {
+		out = append(out, "MAGPIE_LOCAL_KEY="+k)
+	}
 	// a plugin that drives an agent's interactive mode runs
 	// `$MAGPIE_EXE tui-helper` (internal/tuihelper) for its terminal
 	if exe, err := os.Executable(); err == nil {
 		out = append(out, "MAGPIE_EXE="+exe)
 	}
+	// and the program a release runs those helpers as (internal/helperexe),
+	// to start them as directly: the two helpers alone start in half the
+	// time and take ~2.5 MB less each than the whole magpie would
+	if p := helperExe(); p != "" {
+		out = append(out, "MAGPIE_HELPER_EXE="+p)
+	}
 	return out
 }
+
+// helperExe is helperexe.Path; a var for tests.
+var helperExe = helperexe.Path
 
 // Fetch sends r through the provider's plugin — its loader's fetch, or
 // Bun's own when it gives none — and streams back the reply.
@@ -2262,14 +2895,19 @@ func Fetch(ctx context.Context, r FetchRequest) (*http.Response, error) {
 	if err := netproxy.Held(ctx); err != nil {
 		return nil, err
 	}
-	h, err := get(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if r.Proxy == "" {
 		r.Proxy = proxyOf(ctx)
 	}
-	id, c, err := h.beginStream(ctx)
+	var (
+		h  *host
+		id int64
+		c  *call
+	)
+	err := onHost(func() (*host, error) { return get(ctx) }, func(got *host) (err error) {
+		h = got
+		id, c, err = h.beginStream(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -2401,7 +3039,10 @@ type body struct {
 	c      *call
 	ctx    context.Context
 	buf    []byte        // the chunk in hand, not yet read
+	kept   *[]byte       // the frame buffer buf is in, given back once read
 	frame  int           // the frame in hand's overhead, credited when it is done
+	unpaid int           // credit the reader owes the child and hasn't sent (see pay)
+	idle   *time.Timer   // the idle watchdog, made at the body's first wait
 	answer *message      // the call's answer, once it came
 	closed chan struct{} // closed when the body is closed or given up on
 	once   sync.Once
@@ -2415,9 +3056,9 @@ func (b *body) Read(p []byte) (int, error) {
 	// bodyIdleWait after the last one came, so a plugin gone silent mid-reply
 	// (its socket half-alive on a dead network, #4934) ends the read instead
 	// of holding it for ever. The wait runs only while this Read is the one
-	// waiting, and every pass through the loop waits on a fresh window.
-	idle := time.NewTimer(bodyIdleWait)
-	defer idle.Stop()
+	// waiting, and every pass through the loop waits on a fresh window. A
+	// Read answered from what is in hand makes no timer, and a body makes
+	// one timer for all its waits, not one a wait.
 	for {
 		// the end comes first, every time round: a closed body reads
 		// nothing more, and a cancel is not left behind what is queued
@@ -2433,19 +3074,20 @@ func (b *body) Read(p []byte) (int, error) {
 		if len(b.buf) > 0 {
 			n := copy(p, b.buf)
 			b.buf = b.buf[n:]
-			// the bytes are the reader's now: give the child that much
+			// the bytes are the reader's now: the child gets that much
 			// credit back, so a slow reader pauses its upstream and a fast
 			// one keeps it flowing
-			b.c.credit(n)
+			b.pay(n)
 			return n, nil
 		}
+		b.done()
 		if m, ok := b.c.pop(); ok {
 			if b.frame > 0 {
 				// the frame that was in hand is done: its overhead comes back
 				// with the bytes already credited for it
-				b.c.credit(b.frame)
+				b.pay(b.frame)
 			}
-			b.buf = m.raw
+			b.buf, b.kept = m.raw, m.kept
 			b.frame = frameOverhead
 			continue
 		}
@@ -2465,6 +3107,12 @@ func (b *body) Read(p []byte) (int, error) {
 			b.answer = m
 			continue
 		}
+		if b.idle == nil {
+			b.idle = time.NewTimer(bodyIdleWait)
+		} else {
+			b.idle.Reset(bodyIdleWait)
+		}
+		idle := b.idle
 		select {
 		case <-b.c.wake:
 		case m := <-b.c.done:
@@ -2472,24 +3120,46 @@ func (b *body) Read(p []byte) (int, error) {
 			// read first, at the top of the loop
 			b.answer = &m
 		case <-b.closed:
+			idle.Stop()
 			return 0, errBodyClosed
 		case <-b.ctx.Done():
+			idle.Stop()
 			b.giveUp()
 			return 0, b.ctx.Err()
 		case <-b.h.dead:
-			continue
 		case <-idle.C:
 			b.giveUp()
 			return 0, fmt.Errorf("the plugin sent nothing for %s; that fetch was given up on", bodyIdleWait)
 		}
-		// whatever the wait answered, the silence counts afresh from here
-		if !idle.Stop() {
-			select {
-			case <-idle.C:
-			default:
-			}
-		}
-		idle.Reset(bodyIdleWait)
+		// whatever the wait answered, the silence counts afresh from the
+		// next wait (Go 1.23's timers: a stopped one sends nothing stale)
+		idle.Stop()
+	}
+}
+
+// done gives the frame buffer in hand back, once Read has copied every
+// byte of it out. Only Read calls it: Close may come from another
+// goroutine while Read copies, so the buffer is never given back there
+// (the GC takes it).
+func (b *body) done() {
+	if b.kept != nil {
+		freeFrameBuf(b.kept)
+		b.kept, b.buf = nil, nil
+	}
+}
+
+// pay owes the child n bytes of credit, and sends what is owed once it is
+// a quarter of the call's window. A reader of a stream's small chunks sent
+// two credits a chunk, each a line written to the child and parsed there;
+// now it sends one a quarter window. The child is held only when less than
+// frameOverhead of its window is left. What it has out is what is queued or
+// on its way, and what is owed: with nothing queued or on its way, that is
+// less than a quarter window, so a reader waiting is never waiting on it.
+func (b *body) pay(n int) {
+	b.unpaid += n
+	if b.unpaid >= b.c.window/4 {
+		b.c.credit(b.unpaid)
+		b.unpaid = 0
 	}
 }
 

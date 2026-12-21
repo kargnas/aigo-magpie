@@ -150,6 +150,19 @@ func codexProxyFor(cfg, base string) (proxy, from string) {
 	return p, k
 }
 
+// CodexProxyCatches says whether this machine's Codex, configured by the
+// config.toml at cfg, sends its requests for base through a proxy
+// (codexProxyFor): its MCP client reads the same settings, so an MCP
+// server at base is asked through that proxy too, and the Library gives
+// Codex magpie's MCP router as a command then (library.hubBridged). Only
+// what is set is read, nothing is asked of the proxy: one that passes
+// 127.0.0.1 on now may not after a switch of its mode, and the command
+// reaches magpie either way.
+func CodexProxyCatches(cfg, base string) bool {
+	p, _ := codexProxyFor(cfg, base)
+	return p != ""
+}
+
 func systemProxyName() string {
 	if codexProxyOS == "windows" {
 		return "Windows' proxy settings"
@@ -270,4 +283,19 @@ func codexProxiedDetail(base, proxy, from string) string {
 		d += "or add export NO_PROXY=127.0.0.1 to your shell profile (~/.zshrc): Codex in a terminal and the ChatGPT app's Codex both read it, "
 	}
 	return d + "then quit and reopen Codex. Until then, Disconnect from magpie puts Codex's config back as it was."
+}
+
+// unseenProxyDetail says what answered the agent's request for to in
+// magpie's place, with status at at, when magpie can't tell which proxy
+// it is: one set in the terminal the agent runs in, which magpie doesn't
+// see, or one the system's own probe found passing requests on.
+func unseenProxyDetail(name, to, status string, at time.Time, windows bool) string {
+	d := name + "'s request to magpie (" + strings.TrimPrefix(to, "http://") + ") at " + at.Format("15:04") + " was answered with " + status + " by something other than magpie: magpie never got it, so restarting " + name + " won't help. " +
+		"Most likely a proxy " + name + " sends it through answered: HTTP_PROXY, HTTPS_PROXY or ALL_PROXY where it runs, "
+	if windows {
+		d += "or Windows' proxy settings. Add 127.0.0.1 to NO_PROXY where that proxy is set, or to \"Don't use the proxy server for addresses beginning with\" in Windows' proxy settings (127.* there is not enough for " + name + "), "
+	} else {
+		d += "or the system's proxy settings. Add 127.0.0.1 to NO_PROXY where that proxy is set (export NO_PROXY=127.0.0.1 in your shell profile, such as ~/.zshrc), "
+	}
+	return d + "or have the proxy send 127.0.0.1 direct (a DIRECT rule for 127.0.0.0/8, or rule mode rather than global), then quit and reopen " + name + ". Until then, Disconnect from magpie puts " + name + "'s config back as it was."
 }

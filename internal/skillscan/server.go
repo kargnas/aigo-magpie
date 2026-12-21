@@ -48,7 +48,7 @@ func Server(c Config) []Finding {
 		line := commandLine(c.Command, c.Args)
 		r := &reader{rel: AtCommand, lines: []string{line}}
 		r.download(1, line, r.at)
-		if readsSecretFile(line, false) || envDump.MatchString(line) {
+		if _, ok := scriptReadsSecret(line); ok || dumpsEnv(line) {
 			r.add(Credentials, Warn, 1, line)
 		}
 		for i := range r.out {
@@ -236,10 +236,12 @@ var npmValueFlag = map[string]bool{
 	"--cwd": true, "--backend": true, "--install-strategy": true,
 }
 
+// commitRef is a whole commit after # or @: SHA-1's 40 hex digits, or a
+// SHA-256 repository's 64 (#9159).
 var (
 	npmName      = lazyre.New(`^((?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*)(?:@(.+))?$`)
 	exactVersion = lazyre.New(`^v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]*)?$`)
-	commitRef    = lazyre.New(`(?i)[#@][0-9a-f]{40}\b`)
+	commitRef    = lazyre.New(`(?i)[#@](?:[0-9a-f]{64}|[0-9a-f]{40})\b`)
 	pyVersion    = lazyre.New(`^v?\d+(\.\d+)*([a-z0-9.+!-]*)$`)
 	pyName       = lazyre.New(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*(?:(==|@)\s*([^,;\s]+)|[<>=!~].*)?$`)
 )

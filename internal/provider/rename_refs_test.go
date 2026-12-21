@@ -28,9 +28,9 @@ func renamesTold(t *testing.T) *[][2]string {
 // its id at relay4, beside picks of another provider's that stay.
 func pickedOnRelay4(s *settings.Settings) {
 	for _, p := range []*string{
-		&s.Vision, &s.Translate, &s.ImageGen, &s.VideoGen, &s.RedactRouteTo,
+		&s.Vision, &s.Translate, &s.ImageGen, &s.VideoGen, &s.SpeechToText, &s.TextToSpeech, &s.RedactRouteTo,
 		&s.CodexTitles, &s.CodexDescriptions, &s.CodexPredictions, &s.CodexSuggestions,
-		&s.CodexAutoReview, &s.CodexSubagentModel, &s.CodexCompactModel,
+		&s.CodexAutoReview, &s.CodexImages, &s.CodexSubagentModel, &s.CodexCompactModel,
 		&s.AgySubagentModel, &s.DesktopSubagentModel, &s.DshCompactModel,
 		&s.GroupDraft,
 	} {
@@ -53,7 +53,8 @@ func pickedOnRelay4(s *settings.Settings) {
 	s.RelayCheckins = map[string]bool{"relay4": true, "other": true}
 	s.CheckinAtOf = map[string]string{"relay:relay4": "08:30", "relay:other": "09:00", "trae": "10:00"}
 	s.ClockZones = map[string]string{"checkinAtOf/relay:relay4": "Asia/Shanghai", "checkinAtOf/trae": "UTC"}
-	s.ProviderGroups = []settings.ProviderGroup{{ID: "g1", Name: "Relays", Members: []string{"other", "relay4"}, Folded: true}}
+	s.ProviderGroups = []settings.ProviderGroup{{ID: "g1", Name: "Relays", Members: []string{"other", "relay4"}, Folded: true},
+		{ID: "g2", Name: "Rule", Match: "relay", Out: []string{"relay4", "x"}}}
 }
 
 // wantOnRelay5 checks every setting pickedOnRelay4 wrote names relay5 now,
@@ -62,9 +63,10 @@ func wantOnRelay5(t *testing.T, s settings.Settings) {
 	t.Helper()
 	for name, got := range map[string]string{
 		"Vision": s.Vision, "Translate": s.Translate, "ImageGen": s.ImageGen, "VideoGen": s.VideoGen,
+		"SpeechToText": s.SpeechToText, "TextToSpeech": s.TextToSpeech,
 		"RedactRouteTo": s.RedactRouteTo, "CodexDescriptions": s.CodexDescriptions,
 		"CodexPredictions": s.CodexPredictions, "CodexSuggestions": s.CodexSuggestions,
-		"CodexAutoReview": s.CodexAutoReview, "CodexSubagentModel": s.CodexSubagentModel,
+		"CodexAutoReview": s.CodexAutoReview, "CodexImages": s.CodexImages, "CodexSubagentModel": s.CodexSubagentModel,
 		"CodexCompactModel": s.CodexCompactModel, "AgySubagentModel": s.AgySubagentModel,
 		"DesktopSubagentModel": s.DesktopSubagentModel, "DshCompactModel": s.DshCompactModel,
 		"GroupDraft": s.GroupDraft,
@@ -97,7 +99,9 @@ func wantOnRelay5(t *testing.T, s settings.Settings) {
 	check("RelayCheckins", s.RelayCheckins, map[string]bool{"relay5": true, "other": true})
 	check("CheckinAtOf", s.CheckinAtOf, map[string]string{"relay:relay5": "08:30", "relay:other": "09:00", "trae": "10:00"})
 	check("ClockZones", s.ClockZones, map[string]string{"checkinAtOf/relay:relay5": "Asia/Shanghai", "checkinAtOf/trae": "UTC"})
-	check("ProviderGroups", s.ProviderGroups, []settings.ProviderGroup{{ID: "g1", Name: "Relays", Members: []string{"other", "relay5"}, Folded: true}})
+	// taken out of a rule's group by hand, it stays out under its new id
+	check("ProviderGroups", s.ProviderGroups, []settings.ProviderGroup{{ID: "g1", Name: "Relays", Members: []string{"other", "relay5"}, Folded: true},
+		{ID: "g2", Name: "Rule", Match: "relay", Out: []string{"relay5", "x"}}})
 }
 
 // A provider renamed is named by its new id in every setting that picked
@@ -187,6 +191,18 @@ func TestFoldMovesProviderRefs(t *testing.T) {
 	foldHome(t)
 	told := renamesTold(t)
 	saveAll(t, nvidiaCopy("nvidia", "NVIDIA #001", "nvapi-1"), nvidiaCopy("nvidia-2", "NVIDIA #002", "nvapi-2"))
+	if err := SaveGroup(Group{ID: "fold-acct", Name: "Fold Acct", Members: []string{"nvidia/z-ai/glm-5.3", "nvidia-2/z-ai/glm-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FirstInGroup("fold-acct", "nvidia-2/"+KeyID("nvapi-2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveGroup(Group{ID: "fold-mem", Name: "Fold Mem", Members: []string{"nvidia/z-ai/glm-5.3", "nvidia-2/z-ai/glm-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FirstInGroup("fold-mem", FirstMemberPrefix+"nvidia-2/z-ai/glm-5.3:high"); err != nil {
+		t.Fatal(err)
+	}
 	s := settings.Load()
 	s.Vision = "nvidia-2/z-ai/glm-5.3"
 	s.DisabledModels = []string{"nvidia-2/deepseek-ai/deepseek-v4"}
@@ -215,5 +231,11 @@ func TestFoldMovesProviderRefs(t *testing.T) {
 	}
 	if want := [][2]string{{"nvidia-2", "nvidia"}}; !slices.Equal(*told, want) {
 		t.Errorf("hooks told %v, want %v", *told, want)
+	}
+	if g, _, _ := FindGroup("group/fold-acct"); g.First != "nvidia/"+KeyID("nvapi-2") {
+		t.Errorf("Fold account pin = %q, want %q", g.First, "nvidia/"+KeyID("nvapi-2"))
+	}
+	if g, _, _ := FindGroup("group/fold-mem"); g.First != FirstMemberPrefix+"nvidia/z-ai/glm-5.3:high" {
+		t.Errorf("Fold member pin = %q, want %q", g.First, FirstMemberPrefix+"nvidia/z-ai/glm-5.3:high")
 	}
 }

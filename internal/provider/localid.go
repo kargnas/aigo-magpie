@@ -38,9 +38,18 @@ type localIDs struct {
 	own   map[string]string // the id it is listed by → own id
 }
 
+// sharedModelIDs returns ModelIDs from the held settings during a Hold so a
+// freshly written settings.json is not re-read from disk for every model.
+func sharedModelIDs() map[string]string {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelIDs
+	}
+	return settings.SharedModelIDs()
+}
+
 // modelIDsOf are the ids the user gave the provider pid's models.
 func modelIDsOf(pid string) localIDs {
-	return idsIn(settings.SharedModelIDs(), pid)
+	return idsIn(sharedModelIDs(), pid)
 }
 
 func idsIn(all map[string]string, pid string) localIDs {
@@ -166,6 +175,10 @@ func (p Provider) ids() localIDs {
 // id the vendor is asked for it by, the same as model unless the user
 // lists it by another (SetModelID).
 func (p Provider) OwnModelID(model string) string { return p.ids().ownOf(model) }
+
+// OwnModelIDs is OwnModelID with pid's model ids read once, for a ledger
+// scan whose records all keep the ids their providers list them by
+func OwnModelIDs(pid string) func(string) string { return modelIDsOf(pid).ownOf }
 
 // ListedModelID is the id p lists its model of its own id own by: the one
 // the user gave it, else own.
@@ -300,6 +313,7 @@ func setModelID(ref, id string) (string, bool, error) {
 	}
 	s.MoveModel(p.ID+"/"+cur, p.ID+"/"+id)
 	moveModelLists(&s, p.ID+"/"+cur, p.ID+"/"+id)
+	moveModelJobRefs(&s, p.ID+"/"+cur, p.ID+"/"+id)
 	mapEffortDeciders(&s, func(m string) string {
 		if m == p.ID+"/"+cur {
 			return p.ID + "/" + id
@@ -309,12 +323,7 @@ func setModelID(ref, id string) (string, bool, error) {
 	if err := settings.Save(s); err != nil {
 		return "", false, err
 	}
-	if ModelMoved != nil {
-		if err := ModelMoved(p.ID+"/"+cur, p.ID+"/"+id); err != nil {
-			return replaced, true, err
-		}
-	}
-	return replaced, true, nil
+	return replaced, true, modelIDMoved(p.ID+"/"+cur, p.ID+"/"+id)
 }
 
 // ModelMoved, when set, gives what another package keeps of a provider's
@@ -364,6 +373,9 @@ func moveModelRefs(pid, from, to string, account bool) error {
 		for k, ms := range q.AccountModelsSeen {
 			q.AccountModelsSeen[k] = moved(ms)
 		}
+		for k, ms := range q.AccountAdded {
+			q.AccountAdded[k] = moved(ms)
+		}
 		if n, ok := q.Contexts[from]; ok {
 			if _, has := q.Contexts[to]; !has {
 				q.Contexts[to] = n
@@ -387,7 +399,7 @@ func moveModelRefs(pid, from, to string, account bool) error {
 		}
 		return m
 	}
-	mapModelRefs(&f, ref)
+	mapModelRefs(&f, ref, true)
 	return store(f)
 }
 

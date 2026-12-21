@@ -53,9 +53,12 @@
     const from = shown[where] ?? 0;
     shown[where] = to;
     node.textContent = money(to);
+    node.says = [money(to)];
     if (calmNow() || Math.abs(to - from) < 0.01 || document.hidden) return node;
     const t0 = performance.now(), ms = Math.min(900, 520 + 120 * Math.log10(1 + Math.abs(to - from)));
     node.textContent = money(from);
+    // what it says on the way is as long as one of these (fitSum)
+    node.says = [money(to), money(from)];
     const step = (now) => {
       if (!node.isConnected) return;
       // a frame's time can be before t0, which is read after it began
@@ -66,6 +69,65 @@
     requestAnimationFrame(step);
     return node;
   }
+  // fitSum: a sum in large type is said whole inside its card (hh0592821
+  // on Discord: a big one ran past the Routing groups page's card, and
+  // was cut after a period's switch). Its type shrinks to the room the
+  // card has, for the longest figure a roll says on the way; at the least
+  // size it breaks between its digits instead. A card out of sight has no
+  // room to measure: it is fitted when it is seen, and again whenever its
+  // width changes (sized, below)
+  const LEAST = { hero: 20, side: 14 };
+  function fitSum(node) {
+    if (!node?.says || !node.isConnected) return;
+    node.style.fontSize = "";
+    node.classList.remove("sv-wrap");
+    const room = node.clientWidth;
+    if (!(room > 0)) return;
+    const was = node.textContent, r = document.createRange();
+    // the widest of what it says, at the size it has now
+    const need = () => {
+      let most = 0;
+      for (const s of node.says) {
+        node.textContent = s;
+        r.selectNodeContents(node);
+        most = Math.max(most, r.getBoundingClientRect().width, node.scrollWidth);
+      }
+      node.textContent = was;
+      return most;
+    };
+    const least = LEAST[node.fits] || 14;
+    let size = parseFloat(getComputedStyle(node).fontSize);
+    // type is not quite in proportion to its size (glyphs snap to pixels),
+    // so it is measured again at the size it was given, up to three times
+    let w = need();
+    for (let i = 0; w > room && i < 3; i++) {
+      size = Math.max(least, Math.floor((size * room) / w * 4) / 4 - 0.25);
+      node.style.fontSize = size + "px";
+      w = need();
+      if (size === least) break;
+    }
+    // still too wide at the least size: it breaks between its digits
+    if (w > room) node.classList.add("sv-wrap");
+  }
+  // sized: each card's sum fitted again a frame after its width changed
+  // (a window resized, the page shown, its narrow layout put on first)
+  const widths = new WeakMap();
+  const sized = typeof ResizeObserver === "function" ? new ResizeObserver((es) => {
+    for (const e of es) {
+      const w = Math.round(e.contentRect.width);
+      // out of sight (0 wide) is a width too: a sum drawn there is
+      // fitted when it comes back, at the width it had before
+      if (widths.get(e.target) === w) continue;
+      widths.set(e.target, w);
+      if (!w) continue;
+      requestAnimationFrame(() => fitSum(e.target.querySelector(":scope > [data-fit]")));
+    }
+  }) : null;
+  const fitted = (node, where) => {
+    node.fits = where;
+    node.dataset.fit = where;
+    return node;
+  };
   // the percent less, the one that travels as a card folds
   const pctTag = (cls, s) => { const b = el("b", cls, t("{pct}% less", { pct: pctOf(s) })); b.dataset.m = "pct"; return b; };
   const dayWord = (day) => {
@@ -104,6 +166,25 @@
   // 12-05; settings.NoSavingsCard, on the root as savings is)
   if (window.bootPrefs?.noSavingsCard) document.documentElement.dataset.savingsCard = "off";
   const cardOff = () => document.documentElement.dataset.savingsCard === "off";
+  // panelOff: the Routing groups page's panel's Hide kept that panel away
+  // and left the small cards be (chen, 12-06; settings.NoSavingsPanel)
+  if (window.bootPrefs?.noSavingsPanel) document.documentElement.dataset.savingsPanel = "off";
+  const panelOff = () => document.documentElement.dataset.savingsPanel === "off";
+  // groupsOff: the line under each group's Tokens row put away alone, by
+  // its right-click Hide this line (client.js) or Settings › General ›
+  // Advanced (chen, 12-07; settings.NoGroupSavings), the panel kept
+  if (window.bootPrefs?.noGroupSavings) document.documentElement.dataset.groupSavings = "off";
+  const groupsOff = () => document.documentElement.dataset.groupSavings === "off";
+  // and every group's Tokens row put away by its right-click Hide this
+  // line (client.js) or Settings › General › Advanced (chen on Discord,
+  // 12-09; settings.NoGroupTokens), marked here as the savings are, since
+  // sync is where each settings read lands
+  if (window.bootPrefs?.noGroupTokens) document.documentElement.dataset.groupTokens = "off";
+  // and the names on Routing and Routing groups left plain words by
+  // Settings › General › Advanced › Names open their settings (chen on
+  // Discord, 12-15; settings.NoNameLinks): marked here, which runs from
+  // the start, as client.js's page is drawn only once it is first shown
+  if (window.bootPrefs?.noNameLinks) document.documentElement.dataset.nameLinks = "off";
   // drawnIn: the currency every place was last drawn in
   let drawnIn = "";
   function draw() {
@@ -141,7 +222,12 @@
   // a faint × at the card's top right, there while the pointer is over it
   // or focus is in it, and always on a touch screen (routing.css): it
   // hides the small cards alone, the Routing groups page's panel kept
-  // (chen, 12-05), and the status line says where they come back
+  // (chen, 12-05), and the status line says where they come back. Said
+  // with the card gone, not once the setting is written: that waited
+  // seconds (chen, 12-18); a write that fails brings the card back and
+  // says why over it. The setting is marked in state.settings at once, so
+  // a state read or a tick's sync() while the write is out (it keeps
+  // state.settings while a write overlaps) doesn't draw the card again
   function closer(box) {
     const x = el("button", "icon sv-x");
     x.type = "button";
@@ -150,21 +236,56 @@
     x.append(svg(CROSS, 12));
     x.onclick = async (e) => {
       e.stopPropagation();
+      const was = state.settings?.noSavingsCard;
       box.hidden = true;
+      state.settings = { ...state.settings, noSavingsCard: true };
       window.fit?.();
+      status(t("Card hidden; Routing savings in Settings › General brings it back"), "ok", 6000);
       try {
         prefs = await writingPrefs(api("settings/savings", { card: false }));
         state.settings = prefs;
       } catch (err) {
+        state.settings = { ...state.settings, noSavingsCard: was };
         box.hidden = false;
         window.fit?.();
         statusTErr(err);
+        sync();
         return;
       }
       sync();
-      status(t("Card hidden; Routing savings in Settings › General brings it back"), "ok", 6000);
     };
     return x;
+  }
+
+  // ---------- the panel's Hide ----------
+  // a text button before the panel's fold: it hides this panel alone, the
+  // small cards kept (chen, 12-06), and the status line says where it
+  // comes back, as the ×'s does. Only on the open panel's row: folded,
+  // the row is the sum and the chevron, and Hide comes and goes with the
+  // periods and Share as the panel folds (chen, 12-06). Said with the
+  // panel gone, and marked in state.settings at once, as the ×'s is
+  // (chen, 12-18)
+  function hider() {
+    const b = el("button", "text sv-hide", t("Hide"));
+    b.type = "button";
+    b.onclick = async () => {
+      const was = state.settings?.noSavingsPanel;
+      hero.hidden = true;
+      state.settings = { ...state.settings, noSavingsPanel: true };
+      status(t("Panel hidden; Routing savings in Settings › General brings it back"), "ok", 6000);
+      try {
+        prefs = await writingPrefs(api("settings/savings", { panel: false }));
+        state.settings = prefs;
+      } catch (err) {
+        state.settings = { ...state.settings, noSavingsPanel: was };
+        drawHero();
+        statusTErr(err);
+        sync();
+        return;
+      }
+      sync();
+    };
+    return b;
   }
 
   // ---------- the window's sidebar ----------
@@ -207,6 +328,7 @@
       sideChev.append(svg(CHEV, 14));
       sideBox.append(side, closer(sideBox));
       foot.append(sideBox);
+      sized?.observe(side);
     }
     sideBox.hidden = false;
     side.classList.toggle("folded", sideFolded);
@@ -227,7 +349,8 @@
     head.append(el("span", "sv-k", t("Saved by routing")), sideChev);
     const sub = el("span", "sv-sub");
     sub.append(pctTag("", s), " · " + periodWord(period));
-    side.replaceChildren(head, sum, sub, spark(s.days || []), side.go);
+    side.replaceChildren(head, fitted(sum, "side"), sub, spark(s.days || []), side.go);
+    fitSum(sum);
   }
 
   // ---------- the tray panel ----------
@@ -276,6 +399,7 @@
     hero = el("section", "sv-hero");
     hero.dataset.feature = "groups";
     hero.hidden = true;
+    sized?.observe(hero);
     // the page shown again draws it, and asks if a minute has gone by
     const v = $("#view-groups");
     if (v) new MutationObserver(() => { if (groupsShown()) { sync(); drawHero(); tick(); } }).observe(v, { attributes: true, attributeFilter: ["hidden"] });
@@ -484,7 +608,7 @@
     const s = got[period];
     // nothing said until a period read saved something; then a period
     // being read, or one that saved nothing, keeps the place and says so
-    hero.hidden = off() || !PERIODS.some(([id]) => worth(got[id]));
+    hero.hidden = off() || panelOff() || !PERIODS.some(([id]) => worth(got[id]));
     if (hero.hidden) return;
     hero.classList.toggle("folded", folded);
     const top = el("div", "sv-top");
@@ -510,7 +634,7 @@
       share.onclick = () => savedShare({ s, when: periodWord(period), text: t(SHARE[period], { saved: money(savedOf(s)), pct: pctOf(s) }) });
       top.append(share);
     }
-    top.append(foldButton());
+    top.append(hider(), foldButton());
     if (!worth(s)) {
       const none = el("div", "sv-none", s ? t("Nothing saved in this period") : "");
       hero.replaceChildren(top, none);
@@ -568,29 +692,40 @@
       list.classList.add("enter");
       rowsIn = true;
     }
-    hero.replaceChildren(top, big, line, readout, graph, axis, ...(list.childElementCount ? [list] : []));
+    hero.replaceChildren(top, fitted(big, "hero"), line, readout, graph, axis, ...(list.childElementCount ? [list] : []));
+    fitSum(big);
   }
 
   // ---------- when to read ----------
   const groupsShown = () => mode === "window" && !$("#view-groups")?.hidden;
   function tick(force) {
     sync();
-    // with the small cards away, only the Routing groups page shows it
-    if (!seen() || off() || (cardOff() && !groupsShown()) || (typeof featuresOff !== "undefined" && (featuresOff.has("routing") || featuresOff.has("groups")))) return;
+    // with the small cards away, only the Routing groups page shows it,
+    // and with its panel away too, nothing does
+    if (!seen() || off() || (cardOff() && (panelOff() || !groupsShown())) || (typeof featuresOff !== "undefined" && (featuresOff.has("routing") || featuresOff.has("groups")))) return;
     read(period, force).catch(() => {});
   }
   // sync: Routing savings as the settings this view last read say
-  // (settings.NoSavings, Settings › General's, and NoSavingsCard, a small
-  // card's ×, here or in another window or browser): the page's root
+  // (settings.NoSavings, Settings › General's, NoSavingsCard, a small
+  // card's ×, NoSavingsPanel, the Routing groups page's panel's Hide, and
+  // NoGroupSavings, each group's saving line's,
+  // here or in another window or browser): the page's root
   // marked, the widgets drawn again or hidden, and read for at once when
-  // they come back. Settings › General calls it as its save lands, and a
-  // tick, a focus and the groups page shown again look; app.js has no
-  // part in it (its size budget)
+  // they come back. Settings › General calls it as its save lands, app.js's
+  // load as each state read lands (a focus looks before the read it starts
+  // has landed), and a tick and the groups page shown again look
   function sync() {
     // none until a state is read (applyPrefs.painted): till then the
     // root is as boot.js said
     const s = typeof applyPrefs === "function" && applyPrefs.painted ? state.settings : null;
-    if (!s || (!!s.noSavings === off() && !!s.noSavingsCard === cardOff())) {
+    if (s?.noGroupTokens) document.documentElement.dataset.groupTokens = "off";
+    else if (s) delete document.documentElement.dataset.groupTokens;
+    if (s && !!s.noNameLinks !== (document.documentElement.dataset.nameLinks === "off")) {
+      if (s.noNameLinks) document.documentElement.dataset.nameLinks = "off";
+      else delete document.documentElement.dataset.nameLinks;
+      window.routingNameLinks?.();
+    }
+    if (!s || (!!s.noSavings === off() && !!s.noSavingsCard === cardOff() && !!s.noSavingsPanel === panelOff() && !!s.noGroupSavings === groupsOff())) {
       // the currency moved since (a rate read after the first draw)
       if (drawnIn && drawnIn !== sumIn()) draw();
       return;
@@ -600,6 +735,10 @@
     else delete root.savings;
     if (s.noSavingsCard) root.savingsCard = "off";
     else delete root.savingsCard;
+    if (s.noSavingsPanel) root.savingsPanel = "off";
+    else delete root.savingsPanel;
+    if (s.noGroupSavings) root.groupSavings = "off";
+    else delete root.groupSavings;
     draw();
     if (!off()) tick(true);
   }

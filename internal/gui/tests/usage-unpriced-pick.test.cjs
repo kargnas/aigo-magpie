@@ -7,7 +7,8 @@
 // providers is priced from any provider, by its bare id), a search box
 // when there are many, and a pick opens that model's Set price… sheet.
 // With one model the click opens its sheet at once; on the Overview the
-// sum's note lists the models whose calls weren't priced. Narrow window,
+// sum's note lists the models whose calls weren't priced, each by its own
+// id, a namespace in it kept (#9116). Narrow window,
 // both engines, every language; no backend, the API is faked, and
 // MAGPIE_ASSETS selects older assets to see it fail.
 const assert = require("node:assert/strict");
@@ -15,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../assets"));
 
@@ -52,7 +54,7 @@ function serve(lang, asks) {
       asks.gets.push(model);
       return json({ model, price: null });
     }
-    if (url.pathname === "/api/usage") return json(usage);
+    if (url.pathname === "/api/usage") return json(asks.usage || usage);
     if (url.pathname === "/api/settings") return json(settings());
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], models: [], gateway: { running: false } });
@@ -95,7 +97,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const p = await ctx.newPage();
         p.setDefaultTimeout(5000);
         p.setDefaultNavigationTimeout(60000);
-        p.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(p, engine, errors);
         await p.route("**/*", serve(lang, asks));
         await p.addInitScript(() => { localStorage.setItem("magpie.usageTab", "sessions"); localStorage.setItem("magpie.sessRange", "all"); });
         await p.goto("http://magpie.test/?view=usage");
@@ -154,6 +156,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await sheet.waitFor();
         assert.deepEqual(asks.gets.slice(gets), ["agent-only-9"]);
         assert.equal(await menu.count(), 0);
+        await sheet.locator("input").first().press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // a model's own id keeps its namespace there (#9116, ManTouMT):
+        // qa-a/paperclip-qa and qa-b/paperclip-qa are two models, each
+        // priced at the id its calls are looked up by, not one bare
+        // paperclip-qa no call matches
+        asks.usage = {
+          ...usage, unpriced: 20,
+          models: [
+            G("relay/qa-a/paperclip-qa", "qa-a/paperclip-qa", 300000, { provider: "relay", model: "qa-a/paperclip-qa", unpriced: 10 }),
+            G("relay/qa-b/paperclip-qa", "qa-b/paperclip-qa", 200000, { provider: "relay", model: "qa-b/paperclip-qa", unpriced: 10 }),
+          ],
+        };
+        await p.goto("http://magpie.test/?view=usage");
+        await over.waitFor();
+        await over.click();
+        await menu.waitFor();
+        assert.deepEqual((await menu.locator(".pm-item .pm-name").allTextContents()).map((s) => s.trim()), ["qa-a/paperclip-qa", "qa-b/paperclip-qa"]);
+        await menu.locator(".pm-item", { hasText: "qa-b/paperclip-qa" }).click();
+        await sheet.waitFor();
+        assert.equal(asks.gets.at(-1), "qa-b/paperclip-qa");
 
         assert.deepEqual(errors, []);
         await ctx.close();

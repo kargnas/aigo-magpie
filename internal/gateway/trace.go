@@ -102,8 +102,10 @@ type Route struct {
 	SealedTask    bool         `json:"sealedTask,omitempty"`    // only ChatGPT accounts can read this subagent's task
 	LeadAccount   string       `json:"leadAccount,omitempty"`   // the parent account put first for a sealed task
 	// Compaction: the key or account that sealed the native compaction
-	// the request carries, the only one it went to (#1099): Routing says
-	// so, not that it is the only one on for the model (#2639)
+	// the request carries (#1099); it goes to that one alone, or with a
+	// ChatGPT account's, to the subscription's other ChatGPT accounts too
+	// (#7384). Alone, Routing says so, not that it is the only one on for
+	// the model (#2639)
 	Compaction string `json:"compaction,omitempty"`
 	// Subagent is a Codex, Claude Desktop or Antigravity CLI subagent's
 	// request put on the model set for its subagents, or kept on the one
@@ -138,6 +140,10 @@ type Route struct {
 	Done   bool    `json:"done"`
 	Status int     `json:"status,omitempty"`
 	Error  string  `json:"error,omitempty"`
+	// CapHeld: the one account magpie's own 429 held at the usage cap
+	// set on it (Call.CapHeld), for the page to say in the reader's
+	// language which window, its use and the cap, and where to change it
+	CapHeld *Weighed `json:"capHeld,omitempty"`
 	// Fail: why the failure the agent was told failed (toldFail), set
 	// when it was an earlier try's than the last (Try.Earlier, or every
 	// account after it passed over by a middleware): the request's row
@@ -161,7 +167,7 @@ type Route struct {
 	// counts: streamed replies only (#196)
 	TTFT      int64 `json:"ttft,omitempty"`
 	FirstText int64 `json:"firstText,omitempty"`
-	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start, or a sealed one's start once its reasoning streamed), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -186,6 +192,10 @@ type Route struct {
 	Bytes     int64 `json:"bytes,omitempty"`
 	ContentAt int64 `json:"contentAt,omitempty"`
 	EstTok    int   `json:"estTok,omitempty"`
+	// LiveMs: the ms from the first of its content (text, reasoning or a
+	// tool call) reaching the agent to the last, which EstTok came over:
+	// the Routing page's live speed while it is out
+	LiveMs int64 `json:"liveMs,omitempty"`
 	// Held: the file name, in HeldDir, of the report saved of a request
 	// magpie held too long before routing it and stopped (giveUp)
 	Held string `json:"held,omitempty"`
@@ -276,7 +286,7 @@ type GroupRef struct {
 	Affinity string   `json:"affinity"`
 	Auto     bool     `json:"auto,omitempty"`
 	Sink     bool     `json:"sink,omitempty"` // provider.Group.Sink, as it applies
-	Members  []string `json:"members"`        // those ready, as provider/model[:effort fixed on it]
+	Members  []string `json:"members"`        // those ready, as provider/model[:effort][#account]
 	// Subs: the groups in the group, at any depth, outermost first
 	Subs []SubGroup `json:"subs,omitempty"`
 	// Via: for each of Members, the groups in the group it is of, as
@@ -312,7 +322,12 @@ func groupRef(g provider.Group, ms []provider.Member) *GroupRef {
 	// Shared places keep groups with no model unique to them in the trace
 	places := slices.Clone(ms)
 	for _, m := range ms {
-		ref.Members = append(ref.Members, m.Spelled())
+		member := m.Spelled()
+		if m.Account != "" {
+			_, account, _ := strings.Cut(m.Account, "/")
+			member = provider.WithMemberAccount(member, account)
+		}
+		ref.Members = append(ref.Members, member)
 		if m.Fast {
 			ref.Fast = append(ref.Fast, ref.Members[len(ref.Members)-1])
 		}
@@ -414,8 +429,11 @@ type Weighed struct {
 	// DueBy: "reset" when Due is when an auto-used Codex reset about to
 	// run out starts the windows again, sooner than they renew (#717);
 	// "expiry" when it is when credits in them expire, sooner than they
-	// renew (Allowance.Pace)
-	DueBy string `json:"dueBy,omitempty"`
+	// renew (Allowance.Pace); "short" when it is when a short window
+	// beside the week renews, whose share left (DueLeft) caps what of the
+	// week can be spent before then (Allowance.PaceShort)
+	DueBy   string  `json:"dueBy,omitempty"`
+	DueLeft float64 `json:"dueLeft,omitempty"`
 	// Unreached: how many of Renews' windows, the biggest first, Smart
 	// passes over, as what they have left can't be used up before they
 	// renew unless the next one's is used first: the next one ranks it
@@ -443,8 +461,13 @@ type Weighed struct {
 	// Capped: left out as held at the usage cap the user set on the
 	// account, this cap in percent; Used is then its fullest window's
 	// share, CapBack when the last window at or past it renews
-	Capped  int        `json:"capped,omitempty"`
-	CapBack *time.Time `json:"capBack,omitempty"`
+	Capped int `json:"capped,omitempty"`
+	// CapShare: Capped with its decimal, where the cap has one (99.9,
+	// dzxx on Discord); Capped is then its whole percent, rounded down
+	// and never below 1, as routing history an older magpie reads keeps
+	// it a whole number (traceCap)
+	CapShare float64    `json:"capShare,omitempty"`
+	CapBack  *time.Time `json:"capBack,omitempty"`
 	// CapTurn: held short of Capped, as its next turn is taken to spend
 	// this many points (nearCapHeld)
 	CapTurn float64 `json:"capTurn,omitempty"`
@@ -456,6 +479,14 @@ type Weighed struct {
 	CapAmount float64 `json:"capAmount,omitempty"`
 	CapCount  float64 `json:"capCount,omitempty"`
 	CapUnit   string  `json:"capUnit,omitempty"`
+	// CapWindow: the window that holds it (Capped), as its vendor names
+	// it; CapOwn when the cap there is that window's own, set on its
+	// meter, not the account's Usage cap. CapSpends: what the account
+	// is set to spend past its vendor's 100% ("credits", "extra usage"),
+	// which a cap below 100 holds it before (zwm_vincent on X)
+	CapWindow string `json:"capWindow,omitempty"`
+	CapOwn    bool   `json:"capOwn,omitempty"`
+	CapSpends string `json:"capSpends,omitempty"`
 	// PastCap: at or past the usage cap set on it, and not held there as
 	// the request is one the caps don't hold, Claude Code's auto mode
 	// check (capsPass, maoye_eth on X)
@@ -537,6 +568,21 @@ type Weighed struct {
 	// back of an order that sinks (sink.go); nil when it didn't, or the
 	// order doesn't sink
 	Sunk *time.Time `json:"sunk,omitempty"`
+	// PlanPeak: when the peak hours of its plan end, in which a call
+	// counts against its allowance at a higher rate, sending it behind the
+	// group's members of the same model on another plan (peak.go); nil when
+	// it isn't in them or wasn't moved
+	PlanPeak *time.Time `json:"planPeak,omitempty"`
+	// AccountID is the stable account or key id a group member can pin,
+	// kept apart from Who's current name so same-model members stay distinct.
+	AccountID string `json:"accountId,omitempty"`
+	// barredAccount: a Barred row's provider and account or key id
+	// (barredOf), for a group's 403 to tell those it may use
+	// (groupBarredError, #8603); not in the trace
+	barredAccount [2]string
+	// groupMay: a Barred row that passed a routing group's hold
+	// (planLevel), so one the group may use (groupsHeldError, #8603)
+	groupMay bool
 }
 
 // Try is one candidate trying the request.
@@ -577,7 +623,7 @@ type Try struct {
 	// (claude_entry.go). "" for a try that ran no Claude Code.
 	Entry    string `json:"entry,omitempty"`
 	EntryWhy string `json:"entryWhy,omitempty"`
-	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start, or a sealed one's start once its reasoning streamed), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -596,6 +642,9 @@ type Try struct {
 	// Upstream: the provider an aggregator said answered behind it
 	// (OpenRouter's DeepInfra, Novita …)
 	Upstream string `json:"upstream,omitempty"`
+	// Remote: what a Remote magpie that answered it said of its own
+	// routing: the member there, and its route's id (remote_route.go)
+	Remote *RemoteRoute `json:"remote,omitempty"`
 	// Counted: the model its reply's usage says the request was counted
 	// against, when that names one (Usage.Counted)
 	Counted string `json:"counted,omitempty"`
@@ -648,7 +697,8 @@ type Try struct {
 	// row's kind is that failure's and not the later try's
 	errType string
 	// Queued: ms it waited for one of its key's or account's slots, the
-	// provider's MaxConcurrency out already (concurrency.go)
+	// provider's MaxConcurrency out already (concurrency.go), or for the
+	// account's one turn near its usage cap (cap_near.go, #10763)
 	Queued int64 `json:"queued,omitempty"`
 	// Net: where its time went up to its reply's first byte (TryNet)
 	Net *TryNet `json:"net,omitempty"`
@@ -695,6 +745,9 @@ type planned struct {
 	// own, or the calling key's (keyRouted)
 	routing string
 	grouped bool
+	// dry: planned for a preview (PlanGroup), every pool's state left as
+	// it was
+	dry bool
 }
 
 // shown is the account or key w is of as a message names it: an account
@@ -723,6 +776,9 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.Fit, w.Speaks = keyFit(c.p, c.model, from), c.p.KeyProtocol
 	default:
 		w.Kind = "provider"
+	}
+	if c.p.Account != nil || c.p.Key != "" {
+		w.AccountID = c.p.AccountID()
 	}
 	if l, ok := wg.lefts[c.allowanceKey()]; ok {
 		w.Known, w.Used, w.Renews, w.Pace, w.Credits, w.CreditsFirst = true, l.used, l.renews, l.pace, l.credits, l.first
@@ -753,6 +809,8 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 				w.DueBy = "reset"
 			case l.dueExpiry:
 				w.DueBy = "expiry"
+			case l.dueShort:
+				w.DueBy, w.DueLeft = "short", l.dueLeft
 			}
 		}
 		if rs := l.restarts; !rs.IsZero() && len(l.soon) > 0 && rs.Equal(l.soon[0]) {
@@ -808,6 +866,43 @@ type trace struct {
 	// liftSeq is the seq a rest was last lifted by hand at (lifted): a
 	// page waiting hears of it, though no route changed
 	liftSeq int64
+	// told is when the last pages that wait were answered, by the seq
+	// each answer said (Trace's pace): a page's next ask names it
+	told [traceTold]toldAt
+	// toldN is how many answers were noted in told, the next one's place
+	toldN int
+}
+
+// traceTold is how many answers the trace remembers the time of: a few
+// for each page open at once.
+const traceTold = 16
+
+// toldAt is when a page was answered with the trace at seq.
+type toldAt struct {
+	seq int64
+	at  time.Time
+}
+
+// toldWhen is when a page was first answered with the trace at seq, if
+// one was among the last answers. Called with mu held.
+func (t *trace) toldWhen(seq int64) (time.Time, bool) {
+	var first time.Time
+	for _, a := range t.told {
+		if a.seq == seq && !a.at.IsZero() && (first.IsZero() || a.at.Before(first)) {
+			first = a.at
+		}
+	}
+	return first, !first.IsZero()
+}
+
+// noteTold notes that a page was answered with the trace at seq now,
+// unless another page already was. Called with mu held.
+func (t *trace) noteTold(seq int64, now time.Time) {
+	if _, ok := t.toldWhen(seq); ok {
+		return
+	}
+	t.told[t.toldN%traceTold] = toldAt{seq, now}
+	t.toldN++
 }
 
 // lifted tells the pages waiting that a rest was lifted (Unrest).
@@ -1073,16 +1168,16 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 }
 
 // liveBytes writes a reply's running totals on its route (live.go): the
-// bytes the agent has had, when content last came, and its estimated
-// output tokens. Each write wakes the pages waiting, which gather a
+// bytes the agent has had, when content last came, its estimated output
+// tokens and the ms its content came over. Each write wakes the pages waiting, which gather a
 // moment before they read (traceGather), so a stream's many writes reach
 // a page a few times a second, and the last before a pause is not lost.
-func (t *trace) liveBytes(rt *Route, bytes, contentAt int64, est int) {
+func (t *trace) liveBytes(rt *Route, bytes, contentAt int64, est int, span int64) {
 	if rt == nil {
 		return
 	}
 	t.mu.Lock()
-	rt.Bytes, rt.ContentAt, rt.EstTok = bytes, contentAt, est
+	rt.Bytes, rt.ContentAt, rt.EstTok, rt.LiveMs = bytes, contentAt, est, span
 	t.changed()
 	rt.Seq = t.seq
 	t.mu.Unlock()
@@ -1151,7 +1246,7 @@ func OwnerTrace(ctx context.Context, after int64, wait time.Duration) (TraceStat
 	}
 	// the serving magpie holds a long poll up to 25s; a hung one is let go
 	// a few seconds past that, and at once when the page stops asking
-	c := &http.Client{Timeout: wait + 5*time.Second}
+	c := SelfClient(wait + 5*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/magpie/trace?"+q.Encode(), nil)
 	if err != nil {
 		return TraceState{}, false
@@ -1193,7 +1288,7 @@ func OwnerLanes() (map[string]Lane, bool) {
 	if base == "" {
 		return nil, false
 	}
-	c := &http.Client{Timeout: 700 * time.Millisecond}
+	c := SelfClient(700 * time.Millisecond)
 	res, err := c.Get(base + "/v1/magpie/concurrency")
 	if err != nil {
 		return nil, false
@@ -1217,10 +1312,32 @@ func OwnerLanes() (map[string]Lane, bool) {
 
 // Trace is the routes changed after seq, oldest first. With none, it waits
 // up to wait for one.
+//
+// A page that waits (wait > 0) is answered at most once a traceGather:
+// asked again after an answer it was given less than that ago, it hears
+// of the changes once that much time has passed since. A streamed reply
+// changes its route with every chunk (liveBytes), so there was always a
+// change by the time the page asked again, and the Routing page was
+// answered 35 to 50 times a second for each stream, each answer priced
+// and compressed anew (3-4% of a core a tab). Asked again later than
+// that, after a quiet while, it is answered as before.
 func (s *Server) Trace(ctx context.Context, after int64, wait time.Duration) TraceState {
 	t := &s.trace
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
+	if wait > 0 && after > 0 {
+		t.mu.Lock()
+		at, ok := t.toldWhen(after)
+		t.mu.Unlock()
+		if left := traceGather - time.Since(at); ok && left > 0 {
+			pace := time.NewTimer(left)
+			select {
+			case <-pace.C:
+			case <-ctx.Done():
+				pace.Stop()
+			}
+		}
+	}
 	for {
 		t.mu.Lock()
 		if t.seq < after {
@@ -1239,6 +1356,9 @@ func (s *Server) Trace(ctx context.Context, after int64, wait time.Duration) Tra
 			}
 		}
 		if len(st.Routes) > 0 || wait <= 0 || t.liftSeq > after {
+			if wait > 0 {
+				t.noteTold(st.Seq, time.Now())
+			}
 			t.mu.Unlock()
 			st.Lifted = liftedRests()
 			return st
@@ -1301,4 +1421,35 @@ func routeUsage(id, model, keyID string, u Usage, tier, served string) []RouteUs
 	return append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
 		CacheUnknown: u.cacheNotCounted(), Credits: u.Credits, Tier: tier, TierServed: served})
+}
+
+// traceCap is a cap as Weighed keeps it: its whole percent (Capped), and
+// itself where it has a decimal (CapShare).
+func traceCap(share float64) (int, float64) {
+	if share <= 0 {
+		return 0, 0
+	}
+	whole := max(int(share), 1)
+	if float64(whole) == share {
+		return whole, 0
+	}
+	return whole, share
+}
+
+// capShare is the cap w was held at, in percent, with its decimal.
+func (w Weighed) capShare() float64 {
+	if w.CapShare > 0 {
+		return w.CapShare
+	}
+	return float64(w.Capped)
+}
+
+// capUsedText is a share used as said beside a cap: whole, unless the cap
+// has a decimal, when it is cut to a tenth, never rounded past what was
+// used (99.95 of a 99.9 cap is "99.9", not "100").
+func capUsedText(used, cap float64) string {
+	if cap == math.Trunc(cap) {
+		return strconv.FormatFloat(used, 'f', 0, 64)
+	}
+	return strconv.FormatFloat(math.Floor(used*10)/10, 'f', -1, 64)
 }

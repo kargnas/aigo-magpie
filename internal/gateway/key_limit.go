@@ -222,20 +222,15 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 			out["models"] = who.Models
 		}
 		if who.Quotas {
-			ps := []string{}
-			for id, every := range newQuotaScope(who, provider.Catalog()).every {
-				if every {
-					ps = append(ps, id)
-				}
-			}
-			slices.Sort(ps)
-			out["quotaProviders"] = ps
+			out["quotaProviders"] = newQuotaScope(who, provider.Catalog()).providers()
 		}
 	}
 	// an issued key is held to the limits of the key it was issued under
 	// too, which count every key issued under it: "issuerLimits"
+	var issuerLimits []budget.Status
 	if who.KeyID != "" && who.Issuer != nil && len(who.Issuer.Limits()) > 0 {
-		out["issuerLimits"] = budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock())
+		issuerLimits = accountUnnamed(budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock()))
+		out["issuerLimits"] = issuerLimits
 	}
 	// "mcp", the MCP servers and tools a key is held to (access.Key.MCP)
 	if who.KeyID != "" && len(who.MCP) > 0 {
@@ -245,12 +240,19 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 		out["expires"] = who.Expires
 	}
 	// "maxConcurrency", how many of its requests may be in flight at once
-	// (key_slots.go), and its issuer's
+	// (key_slots.go), and its issuer's; "noQueue" when one past it is
+	// turned away at once rather than wait
 	if who.KeyID != "" && who.MaxConcurrency > 0 {
 		out["maxConcurrency"] = who.MaxConcurrency
+		if who.NoQueue {
+			out["noQueue"] = true
+		}
 	}
 	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxConcurrency > 0 {
 		out["issuerMaxConcurrency"] = who.Issuer.MaxConcurrency
+		if who.Issuer.NoQueue {
+			out["issuerNoQueue"] = true
+		}
 	}
 	// "maxSessions", how many of its conversations may be active at once
 	// (session_cap.go), and its issuer's
@@ -260,13 +262,30 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxSessions > 0 {
 		out["issuerMaxSessions"] = who.Issuer.MaxSessions
 	}
-	if who.KeyID == "" || len(who.Limits()) == 0 {
+	if !who.Limited() {
 		writeJSON(w, 200, out)
 		return
 	}
-	all := budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock())
+	var all []budget.Status
+	if len(who.Limits()) > 0 {
+		all = accountUnnamed(budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock()))
+	}
+	for _, st := range issuerLimits {
+		st.Issuer = true
+		all = append(all, st)
+	}
 	out["limited"], out["limit"], out["limits"] = true, budget.Binding(all), all
 	writeJSON(w, 200, out)
+}
+
+// accountUnnamed is limits with no account named: an "account" limit
+// says its window and not whose, the account being the owner's
+// subscription, often an email (#8362), as /v1/magpie/me says it.
+func accountUnnamed(limits []budget.Status) []budget.Status {
+	for i := range limits {
+		limits[i].Account = ""
+	}
+	return limits
 }
 
 // fullCaller: the caller may use all of this magpie, as its owner does:

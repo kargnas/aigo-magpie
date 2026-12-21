@@ -30,7 +30,10 @@ func loadUsed() {
 	if loadKept.off {
 		return
 	}
-	loadKept.last.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	if prev := loadKept.last.Load(); prev <= 0 || now-prev >= int64(time.Second) {
+		loadKept.last.Store(now)
+	}
 	if loadKept.armed.CompareAndSwap(false, true) {
 		time.AfterFunc(loadIdle, loadIdleCheck)
 	}
@@ -54,8 +57,8 @@ func loadIdleCheck() {
 	}
 }
 
-// dropIdleLoad lets go of the loaded catalog and what was built of it,
-// as Reset does, when nothing has read it for loadIdle. What the
+// dropIdleLoad lets go of the loaded catalog and what was indexed of it,
+// as Reset does (but not each provider's built list), when nothing has read it for loadIdle. What the
 // provider package keeps of it is left alone (Forget is not told): the
 // next load reads the same file, and a changed one is Reset by whoever
 // wrote it. It says whether there was anything to let go.
@@ -65,8 +68,14 @@ func dropIdleLoad() bool {
 		loadMu.Unlock()
 		return false
 	}
+	loadedSnap.Store(nil)
 	loaded = false
-	built = nil
+	// built is kept: each provider's list is a few KB of the ~7 MB a
+	// load holds, and the tray's usage and the window's polls ask for
+	// them every few minutes, past loadIdle. Let go with the rest, each
+	// of those parsed the 6 MB file again (~13 MB allocated, ~0.1s)
+	// and freed it again (FreeOSMemory). The next load reads the same
+	// file; a changed one is Reset, which lets built go too.
 	gen++
 	mdev, images, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 	loadMu.Unlock()

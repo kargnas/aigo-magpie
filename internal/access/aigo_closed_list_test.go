@@ -80,6 +80,10 @@ func TestClosedListHoldsIssuedKeys(t *testing.T) {
 	if none.Allows("relay/m") || none.Allows("other/m") {
 		t.Errorf("closed to none, no model named: models %v", none.Models)
 	}
+	grouped := check(issue([]string{"group/g1"}, "relay/"+k1, ClosedList))
+	if !grouped.Allows("group/g1") || grouped.Allows("relay/m") || grouped.Allows("other/m") {
+		t.Errorf("closed key with explicit group model widened: models %v", grouped.Models)
+	}
 
 	// the issuer held to one account: a child closed to none stays so
 	holdIssuer("relay/" + k1)

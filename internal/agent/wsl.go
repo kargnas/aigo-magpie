@@ -2,16 +2,19 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -178,8 +181,12 @@ func (p place) gw() string {
 	return gateway.URL()
 }
 
-func (p place) v1() string       { return p.gw() + "/v1" }
-func (p place) codexURL() string { return p.gw() + gateway.CodexPath }
+func (p place) v1() string { return p.gw() + "/v1" }
+
+// codexURL is where Codex's built-in OpenAI provider reaches magpie: with
+// the local key first in the path while one is asked here (keyPathAt), as
+// it sends its ChatGPT sign-in as its bearer.
+func (p place) codexURL() string { return p.gw() + keyPathAt(p.gw()) + gateway.CodexPath }
 
 // host is the gateway's host as the agent reaches it.
 func (p place) host() string {
@@ -456,6 +463,10 @@ type wslKind struct {
 	// restartAt, when set, is restart's choice at a place (kimi-cli or Kimi
 	// Code 2.x, told by the folder there)
 	restartAt func(place) notice
+	// installed, under $HOME, is where its installer puts bin, looked at
+	// before the distro's PATH: a command another tool has the name of,
+	// which may come first there ("" none)
+	installed string
 	// version: the probe asks the distro's own bin its version (--version),
 	// for an agent whose config depends on it
 	version bool
@@ -691,7 +702,7 @@ var wslKinds = []wslKind{
 	{id: "morph", name: "Mister Morph", dir: ".morph", in: morphIn,
 		restart: newNotice("{agent} in WSL {distro} uses this for new tasks in its Console — restart open morph chats to use it there.")},
 	// no bin: grok is also other tools' name, as on this machine
-	{id: "grok", name: "Grok Build", dir: ".grok", in: grokIn,
+	{id: "grok", name: "Grok Build CLI", dir: ".grok", in: grokIn,
 		restart: newNotice("{agent} in WSL {distro} reads its settings at start-up — restart open grok sessions to use this."),
 		asleep: func(key string) func(map[string]string) []Option {
 			if key != "model" {
@@ -732,8 +743,13 @@ var wslKinds = []wslKind{
 				return withVia(group("Droid", own), "droid", magpieID+"/")
 			}
 		}},
-	// no bin: fx is also the JSON viewer's name
-	{id: "fx", name: "fx", dir: ".fx", in: fxIn,
+	// fx by its folder, or before its first start by a command that says a
+	// 0.x version: fx is also the JSON viewer's name (30 on). Its
+	// installer's ~/.local/bin/fx is asked before the one on PATH, as on
+	// this machine (fxVersion); the version says whether it takes each
+	// model's reasoning levels (#6636).
+	{id: "fx", name: "fx", dir: ".fx", bin: "fx", installed: ".local/bin/fx", in: fxIn, version: true,
+		accept:  func(d distro) bool { return d.Has["dir:.fx"] || strings.HasPrefix(d.Versions["fx"], "0.") },
 		restart: newNotice("{agent} in WSL {distro} reads its settings at start-up — restart open fx sessions to use this.")},
 	{id: "commandcode", name: "Command Code", dir: ".commandcode", bin: "command-code", in: commandCodeIn,
 		restart: newNotice("{agent} in WSL {distro} wants its own sign-in there (cmd login) even for models through magpie, and reads its settings at start-up — restart open Command Code sessions to use this.")},
@@ -780,6 +796,18 @@ var wslKinds = []wslKind{
 		restart: newNotice("{agent} in WSL {distro}: its gateway and WebUI take this at their next reply; restart an open `nanobot agent` chat to use it there.")},
 	{id: "paimon", name: "Paimon", dir: ".config/paimon", bin: "paimon", in: paimonIn,
 		restart: newNotice("{agent} in WSL {distro} reads its model at start-up — restart open paimon sessions there to use this.")},
+	// Alma's desktop app (its folder made once opened) or alma-server,
+	// reached at Windows' localhost (alma_wsl.go): it reads its providers
+	// live, so nothing waits on a restart
+	{id: "alma", name: "Alma", dir: ".config/alma", bin: "alma-server", in: almaIn,
+		asleep: func(key string) func(map[string]string) []Option {
+			if key != "model" {
+				return nil
+			}
+			// its own providers are what its API says, which is asked only
+			// while the distro runs
+			return func(map[string]string) []Option { return withVia(nil, "alma", magpieID+"/") }
+		}},
 	{id: "miniq", name: "miniQ", dir: ".local/share/miniq", bin: "miniq", in: miniqIn,
 		restart: newNotice("{agent} in WSL {distro}: magpie tells its running daemon; if it still answers with the old model, restart miniQ there.")},
 	// Ante ships macOS and Linux builds alone, and suggests WSL on Windows,
@@ -871,16 +899,24 @@ var wslKinds = []wslKind{
 	{id: "antigravity", name: "Antigravity", file: ".antigravity-server/bin/*/language_server", in: antigravityIn,
 		restart: newNotice("{agent} in WSL {distro} reads its gateway as its language server starts there — restart Antigravity, still in WSL mode, to use magpie's models."),
 		asleep: func(key string) func(map[string]string) []Option {
-			if key != "effort" {
-				return nil
-			}
-			// the live one's asks the distro's files whether it is wired
-			return func(cur map[string]string) []Option {
-				if !prefixed(cur["model"]) {
-					return nil
+			// the live one's ask the distro's files whether it is wired
+			switch key {
+			case "effort":
+				return func(cur map[string]string) []Option {
+					if !prefixed(cur["model"]) {
+						return nil
+					}
+					return pickedEfforts("antigravity")
 				}
-				return pickedEfforts("antigravity")
+			case "flash", "flashlite":
+				return func(cur map[string]string) []Option {
+					if !prefixed(cur["model"]) {
+						return nil
+					}
+					return withVia(nil, "antigravity", magpieID+"/")
+				}
 			}
+			return nil
 		}},
 	// Block's goose, by its folder alone: a goose command may be pressly's
 	// database migration tool
@@ -898,6 +934,13 @@ var wslKinds = []wslKind{
 	// there isn't read; its server reads the file again as it changes
 	{id: "penguin", name: "PenguinHarness", dir: ".penguin", bin: "penguin", in: penguinIn,
 		asleep: wslOwnAsleep("penguin", "model")},
+	// OpenClaw's ~/.openclaw in the distro (EKvan on Discord): its
+	// OPENCLAW_HOME, OPENCLAW_STATE_DIR, OPENCLAW_PROFILE and
+	// OPENCLAW_CONFIG_PATH there aren't read. Its gateway reads
+	// openclaw.json again as it changes, so nothing restarts; its live
+	// options read magpie's memory alone, so a stopped distro's are those.
+	{id: "openclaw", name: "OpenClaw", dir: ".openclaw", bin: "openclaw", in: openClawAt,
+		restart: newNotice("{agent} in WSL {distro} takes this up without a restart. A chat that already has a model keeps it: send /model default in that chat to move it onto this one.")},
 	{id: "reasonix", name: "Reasonix", bin: "reasonix", in: reasonixIn, version: true,
 		accept: func(d distro) bool {
 			v := d.Versions["reasonix"]
@@ -951,7 +994,7 @@ func (k wslKind) found(d distro) bool {
 	if k.accept != nil && !k.accept(d) {
 		return false
 	}
-	return k.dir != "" && d.Has["dir:"+k.dir] || k.bin != "" && d.Has["bin:"+k.bin] || k.file != "" && d.Has["file:"+k.file]
+	return k.dir != "" && d.Has["dir:"+k.dir] || k.id == "alma" && d.Has["dir:"+almaWSLDataDir] || k.bin != "" && d.Has["bin:"+k.bin] || k.file != "" && d.Has["file:"+k.file]
 }
 
 // memo is the key a field of the agent is kept under in distro.Values:
@@ -1090,6 +1133,18 @@ func wslAgent(k wslKind, d distro) *Agent {
 				to = gateway.URL() // the gateway, however WSL reaches it
 			}
 			return at, to, refused
+		}
+	}
+	if answered := a.Answered; answered != nil {
+		a.Answered = func(since time.Time) (time.Time, string, string) {
+			if !d.live() {
+				return time.Time{}, "", ""
+			}
+			at, to, status := answered(since)
+			if sameHost(to, d.base()) {
+				to = gateway.URL() // the gateway, however WSL reaches it
+			}
+			return at, to, status
 		}
 	}
 	// the agent may be read after the distro stopped (it is made at most
@@ -1533,6 +1588,23 @@ var wslRun = func(timeout time.Duration, args ...string) ([]byte, error) {
 	// one that says WSL must be updated isn't run again for hours
 	proc.WSLSaid(out, err)
 	return out, err
+}
+
+// wslRunTo is wslRun, with what wsl.exe prints told to w as it comes.
+func wslRunTo(timeout time.Duration, w io.Writer, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "wsl.exe", args...)
+	cmd.Env = append(os.Environ(), "WSL_UTF8=1")
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = io.MultiWriter(&out, w), &errOut
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		ee.Stderr = errOut.Bytes() // as cmd.Output() keeps it
+	}
+	proc.WSLSaid(out.Bytes(), err)
+	return out.Bytes(), err
 }
 
 // wslRootWait is how long wslRoot waits for Windows to open a distro's
@@ -2140,7 +2212,11 @@ var wslProbeScript = sync.OnceValue(func() string {
 			s += `[ -d "$HOME/` + k.dir + `" ] && echo dir:` + k.dir + `; `
 		}
 		if k.bin != "" {
-			s += `p=$(wslcmd ` + k.bin + `) && echo "bin:` + k.bin + ` $p"`
+			look := `wslcmd ` + k.bin
+			if k.installed != "" {
+				look = `{ [ -f "$HOME/` + k.installed + `" ] && [ -x "$HOME/` + k.installed + `" ] && echo "$HOME/` + k.installed + `"; } || ` + look
+			}
+			s += `p=$(` + look + `) && echo "bin:` + k.bin + ` $p"`
 			if k.version {
 				// not one on Windows' drives (WSL's /mnt/c), which isn't the distro's
 				s += ` && case "$p" in /mnt/*) ;; *) echo "ver:` + k.id + ` $(PATH="${p%/*}:$PATH" timeout 10 "$p" --version </dev/null 2>&1 | head -n1)";; esac`
@@ -2152,6 +2228,7 @@ var wslProbeScript = sync.OnceValue(func() string {
 		}
 	}
 	s += `[ -d "$HOME/` + wslCopilotDir + `" ] && echo dir:` + wslCopilotDir + `; `
+	s += `[ -d "$HOME/` + almaWSLDataDir + `" ] && echo dir:` + almaWSLDataDir + `; `
 	for _, dir := range wslAntigravityDirs {
 		s += `[ -d "$HOME/` + dir + `" ] && echo dir:` + dir + `; `
 	}
@@ -2176,7 +2253,7 @@ var wslProbeScript = sync.OnceValue(func() string {
 // they lead (distro.Links): each agent's folder and its skills, and the
 // folders and files the agents keep beside theirs.
 func wslLinkPaths() []string {
-	out := []string{".config", ".local", ".local/share", ".agents", ".agents/skills", ".gemini", ".gemini/config", ".gemini/skills", ".kimi", ".reasonix", ".claude.json", ".slock", ".kimi-code/sessions", wslCopilotDir}
+	out := []string{".config", ".local", ".local/share", ".agents", ".agents/skills", ".gemini", ".gemini/config", ".gemini/skills", ".kimi", ".reasonix", ".claude.json", ".slock", ".kimi-code/sessions", wslCopilotDir, almaWSLDataDir}
 	for _, k := range wslKinds {
 		if k.dir != "" {
 			out = append(out, k.dir, k.dir+"/skills")
@@ -2580,7 +2657,7 @@ var wslViaCandidates = func() []string {
 
 // wslViaListening waits until the gateway listens at ip, as told from here
 // (a connection from Windows itself is let in there); the gateway in
-// another process looks for new vias every 10s. A var for the tests.
+// another process looks for new vias every 3s. A var for the tests.
 var wslViaListening = func(ip string) bool {
 	addr := net.JoinHostPort(ip, gateway.Port())
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
@@ -2641,7 +2718,7 @@ func wslFindVia(d distro, shut string) bool {
 	if shut == url(d.Gateway) && wslNetListening(d.Gateway) {
 		// the WSL network's address, found shut, may have been asked
 		// before the gateway listened there: WSL's adapter comes and goes
-		// with its VM, and the gateway looks for it every 10s
+		// with its VM, and the gateway looks for it every 3s
 		// (gateway.serveWSL). It is asked again once the gateway answers
 		// there from Windows, and kept when it answers: a via is only for
 		// a distro that can't reach it. Once taken, a via is let go only

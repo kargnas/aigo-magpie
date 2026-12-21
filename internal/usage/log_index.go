@@ -11,10 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -40,7 +40,10 @@ type logSnapshot struct {
 	bytes   int64
 	settled bool
 	path    string
-	info    os.FileInfo
+	info    os.FileInfo // usage.jsonl's
+	base    int64       // where usage.jsonl starts in the log: its parts' bytes
+	parts   string      // the parts, as logStream.key
+	unknown bool        // the log couldn't be looked at: never read whole
 	off     int64
 	hash    string // SHA-256 of the log's first off bytes, the ones parsed
 	digest  []byte // the hash's running state, which the next parse continues
@@ -73,7 +76,7 @@ var logIndex struct {
 }
 
 var logIndexNow = time.Now
-var logRecordHash = recordHash
+var logRecordHash = logStreamHash
 
 // File writes must never wait for a historical index rebuild.
 var logAppends struct {
@@ -109,16 +112,34 @@ func readLogSnapshot() *logSnapshot {
 	defer logIndex.Unlock()
 	path := Path()
 	start := logIndexNow()
-	info, err := statLogFile(path)
+	stream, err := statLogStream(path)
+	var info os.FileInfo
+	if err == nil {
+		if info = stream.info; info == nil {
+			err = fs.ErrNotExist
+		}
+	}
 	settled := settledLogStamp(info, start)
 	old := logIndex.snapshot
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && old != nil && old.path == path {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		// A stat that failed but for the log's absence (a busy disk, a share
-		// that blinked) says nothing of the log: the last good read stays, or
-		// every page reads an empty ledger until the next good stat.
-		return old
+		// that blinked, a part that can't be read) says nothing of the log:
+		// the last good read stays, or every page reads an empty ledger
+		// until the next good stat. With none, the log is unknown, not
+		// empty: a snapshot that never reached its end.
+		if old != nil && old.path == path {
+			return old
+		}
+		// (Its info is usage.jsonl's, or its folder's, so a reader that
+		// asks whether it was read whole is told no.)
+		unknown := &logSnapshot{path: path, unknown: true, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
+		if unknown.info, err = statLogFile(path); err != nil {
+			unknown.info, _ = os.Stat(filepath.Dir(path))
+		}
+		return unknown
 	}
-	unchanged := old != nil && old.path == path && (err != nil && old.info == nil || err == nil && sameLogInfo(old.info, info))
+	size := stream.size()
+	unchanged := old != nil && old.path == path && old.parts == stream.key && (err != nil && old.info == nil || err == nil && sameLogInfo(old.info, info))
 	if unchanged && info != nil {
 		if !old.settled && !settled && old.hash != "" && logChangeStamp(info) != "" {
 			// Still in the stamp's tick: hashing the log again proves nothing
@@ -145,7 +166,7 @@ func readLogSnapshot() *logSnapshot {
 		logIndex.version++
 	}
 
-	next := &logSnapshot{path: path, info: info, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
+	next := &logSnapshot{path: path, info: info, base: stream.base, parts: stream.key, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
 	if err != nil {
 		logIndex.snapshot = next
 		return next
@@ -153,8 +174,14 @@ func readLogSnapshot() *logSnapshot {
 	logAppends.Lock()
 	notePath, noteBase, noteLast := logAppends.path, logAppends.base, logAppends.last
 	logAppends.Unlock()
-	trusted := old != nil && old.settled && logChangeStamp(info) != "" && notePath == path && sameLogInfo(oldInfo(old), noteBase) && sameLogInfo(info, noteLast)
-	continued := old != nil && old.path == path && old.info != nil && sameLogFile(old.info, info) && info.Size() > old.info.Size() && (trusted || old.hash != "" && logRecordHash(path, old.off) == old.hash)
+	sameParts := old != nil && old.parts == stream.key
+	trusted := sameParts && old.settled && logChangeStamp(info) != "" && notePath == path && sameLogInfo(oldInfo(old), noteBase) && sameLogInfo(info, noteLast)
+	// usage.jsonl moved into a part (or a part gzipped) is the same log,
+	// the same bytes at the same offsets: what was read of it stands
+	// while its hash says so
+	continued := old != nil && old.path == path && old.info != nil &&
+		(sameParts && sameLogFile(old.info, info) && size > old.size() && (trusted || old.hash != "" && logRecordHash(path, old.off) == old.hash) ||
+			!sameParts && old.off <= size && old.hash != "" && logRecordHash(path, old.off) == old.hash)
 	// The parse is the fingerprint: it hashes the lines it reads, continuing
 	// the old snapshot's hash when it continues its blocks.
 	sum := sha256.New()
@@ -167,7 +194,7 @@ func readLogSnapshot() *logSnapshot {
 		next.full = old.full
 	} else if old == nil {
 		// a start: the blocks kept, and the lines after them
-		if d := logDiskRead(path, info.Size()); d != nil && resumeLogHash(sum, d.full.digest) {
+		if d := logDiskRead(path, size); d != nil && resumeLogHash(sum, d.full.digest) {
 			next.full = d.full
 			next.off, next.first, next.firstOwn = d.full.off, d.full.first, d.full.firstOwn
 			next.blocks, next.probes = d.blocks, d.probes
@@ -187,14 +214,11 @@ func readLogSnapshot() *logSnapshot {
 		}
 		return next
 	}
-	f, err := os.Open(path)
+	f, err := stream.open(next.off)
 	if err != nil {
 		return kept()
 	}
 	defer f.Close()
-	if _, err = f.Seek(next.off, 0); err != nil {
-		return kept()
-	}
 	var tail *rowChunk
 	probes := probeRows{blocks: next.probes}
 	routes := routeRows{}
@@ -216,13 +240,13 @@ func readLogSnapshot() *logSnapshot {
 		next.full = logFull{n: len(next.blocks), probes: n, off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
 			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
 	}
-	rd := bufio.NewReaderSize(io.LimitReader(f, info.Size()-next.off), 64<<10)
+	rd := bufio.NewReaderSize(f, 64<<10)
 	// one record and the reader's own buffer for every line: a Record a
 	// line, which Unmarshal's pointer puts on the heap, and a copy of each
 	// line were ~42 MB of a real log's first read (#2278)
 	var r Record
 	var long []byte
-	for next.off < info.Size() {
+	for next.off < size {
 		var b []byte
 		var e error
 		b, long, e = readLine(rd, long)
@@ -393,14 +417,47 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 	}
 	rows := lentRows() // a matched row's strings are cloned
 	defer rows.release()
+	var sessSet map[string]struct{}
+	if len(sessions) > 4 {
+		sessSet = make(map[string]struct{}, len(sessions))
+		for _, sid := range sessions {
+			sessSet[sid] = struct{}{}
+		}
+	}
+	hasSession := func(sid string) bool {
+		if sessSet != nil {
+			_, ok := sessSet[sid]
+			return ok
+		}
+		return slices.Contains(sessions, sid)
+	}
 	var ids []uint32
+	var idSet map[uint32]struct{}
 	var shapes []bool
 	for _, packed := range s.blocks {
 		if !since.IsZero() && packed.Latest.Before(since) {
 			continue
 		}
-		if known, ok := blockSessions.of(packed); ok && !slices.ContainsFunc(sessions, func(s string) bool { _, in := known[s]; return in }) {
-			continue
+		if known, ok := blockSessions.of(packed); ok {
+			hit := false
+			if len(known) < len(sessions) {
+				for sid := range known {
+					if hasSession(sid) {
+						hit = true
+						break
+					}
+				}
+			} else {
+				for _, sid := range sessions {
+					if _, in := known[sid]; in {
+						hit = true
+						break
+					}
+				}
+			}
+			if !hit {
+				continue
+			}
 		}
 		if sessionsDecoding != nil {
 			sessionsDecoding()
@@ -412,16 +469,34 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 		named := c.codexIdentities != nil
 		ids = ids[:0]
 		for id, str := range c.Strings {
-			if id != 0 && slices.Contains(sessions, str) {
+			if id != 0 && hasSession(str) {
 				ids = append(ids, uint32(id))
 			}
 		}
 		if len(ids) == 0 && !named {
 			continue
 		}
+		if len(ids) > 4 {
+			if idSet == nil {
+				idSet = make(map[uint32]struct{}, len(ids))
+			} else {
+				clear(idSet)
+			}
+			for _, id := range ids {
+				idSet[id] = struct{}{}
+			}
+		}
 		shapes = slices.Grow(shapes[:0], len(c.Shapes))[:len(c.Shapes)]
-		for k, t := range c.Shapes {
-			shapes[k] = named || slices.Contains(ids, t[rowSession]) || slices.Contains(ids, t[rowNativeSession])
+		if len(ids) > 4 {
+			for k, t := range c.Shapes {
+				_, h1 := idSet[t[rowSession]]
+				_, h2 := idSet[t[rowNativeSession]]
+				shapes[k] = named || h1 || h2
+			}
+		} else {
+			for k, t := range c.Shapes {
+				shapes[k] = named || slices.Contains(ids, t[rowSession]) || slices.Contains(ids, t[rowNativeSession])
+			}
 		}
 		for i := range c.Rows {
 			p := &c.Rows[i]
@@ -429,7 +504,7 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 				continue
 			}
 			r := c.row(i)
-			if named && !slices.Contains(sessions, r.Session) && !slices.Contains(sessions, r.NativeSession) {
+			if named && !hasSession(r.Session) && !hasSession(r.NativeSession) {
 				continue
 			}
 			for _, str := range rowText(&r) {
@@ -538,6 +613,14 @@ func marshalLogHash(h hash.Hash) []byte {
 		return nil
 	}
 	return state
+}
+
+// size is how long the log was when s was read: its parts and usage.jsonl.
+func (s *logSnapshot) size() int64 {
+	if s.info == nil {
+		return s.base
+	}
+	return s.base + s.info.Size()
 }
 
 func oldInfo(s *logSnapshot) os.FileInfo {

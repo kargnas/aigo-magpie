@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/catalog"
 )
@@ -32,6 +33,18 @@ const (
 	// (advisor_serve.go): ID the call's, Text the advice, or Name an
 	// error_code and nothing in Text
 	Advice Kind = "advisor"
+	// Fetch is a page magpie's web_fetch read for the model in a Claude
+	// subscription's search turn (search_fetch_card.go): Text the call's
+	// input as JSON (the URL, and the offset and max_chars of a piece),
+	// Hits the page read (its title, the URL it was read
+	// from, the start of its text in Cited), or Name an error_code
+	Fetch Kind = "web_fetch"
+	// ServerBlock is an upstream server-tool block (Anthropic's
+	// server_tool_use, web_search_tool_result, web_fetch_tool_result) kept
+	// verbatim in Sealed (with SealedBy == sealAnthropic) so multi-round
+	// translated turns and DeepSeek follow-ups replay it to the same
+	// Anthropic API without dropping encrypted_content or signature.
+	ServerBlock Kind = "server_block"
 )
 
 // Part is one block of a message.
@@ -58,6 +71,12 @@ type Part struct {
 	// message after a turn's function_call_output items), so turnIn reads
 	// it as the message it was
 	opens bool
+	// starts is on the first part of each user message mergeTurns joined
+	// onto the message before it, so a Chat upstream's string keeps the
+	// messages apart (buildChat): Codex's environment, its user messages
+	// and a compaction's summary after them ran into one another there,
+	// "…SUMMARY-OF-WORKTHIRD-USER-MESSAGE"
+	starts bool
 
 	// tool_result
 	CallID     string
@@ -110,6 +129,13 @@ type Part struct {
 const (
 	sealAnthropic = "anthropic"
 	sealResponses = "responses"
+	// sealDeferred is Claude Code's deferred-tool markup as it sent it,
+	// for a request rebuilt for a Messages upstream (Request.asSent): a
+	// message's tool_addition, tool_removal or tool_reference block (a
+	// ServerBlock), and a tool_result's content that names the tools
+	// ToolSearch loaded (a ToolResult's Sealed). Every other API is told
+	// of them as before, in Text (#9906).
+	sealDeferred = "deferred"
 )
 
 // sealedBy reports whether p is reasoning api sealed.
@@ -183,6 +209,9 @@ type Tool struct {
 	// tools that ToolSearch loads, offered from where they were loaded
 	// (Part.Loads), not from the start (#2660)
 	Deferred bool
+	// cache is the TTL of the client's own cache mark on the tool, which
+	// a request rebuilt as sent keeps (Request.asSent)
+	cache string
 }
 
 // Request is a call to a model, whichever API it arrived in.
@@ -280,16 +309,63 @@ type Request struct {
 	// video (videoInput): a video of an earlier turn is told of in words
 	// (attachmentText) where it would go as a video block (video_input.go)
 	videoOff bool
-	// audioOn is set on a request built for a plugin's model known to
-	// take audio (takesAudio): a sound given inline goes to it as an audio
-	// block on Messages. Anthropic's own API has none, and a vendor or
-	// relay speaking Messages may turn one away, so to any other it is
-	// told of in words.
+	// audioOn is set on a request built for a model known to take audio
+	// (takesAudio) on an API that carries a sound (hearsOn): a sound the
+	// user gave inline goes to it as itself. On Messages that is a
+	// plugin's model only, as an audio block: Anthropic's own API has
+	// none, and a vendor or relay speaking Messages may turn one away. On
+	// Responses it is an input_audio with a data: URL in audio_url, as
+	// OpenAI's API and a Codex account read one (codex_audio.go); on Chat
+	// Completions an input_audio in the shape chatAudio names. To any
+	// other model it is told of in words (attachmentText).
 	audioOn bool
+	// chatAudio is how a Chat Completions upstream reads input_audio
+	// (chatAudioOf), set with audioOn on Chat.
+	chatAudio chatAudioShape
+	// pdfOn is set on a Chat Completions request built for a plugin model
+	// known to take PDF input (takesPDF, chatPDFOn): an inline PDF the user
+	// gave goes to it as a Chat file part (chatPDFPart) rather than
+	// attachmentText. Non-plugin Chat upstreams stay on attachmentText since
+	// third-party Chat endpoints' file part support is uneven (#934).
+	pdfOn bool
+	// serverBlocks is set on a request built for DeepSeek's own Anthropic
+	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
+	// tools wrote in an earlier round (ServerBlock) go back to it as they
+	// came. Nothing says another vendor or relay speaking Messages takes
+	// blocks of a tool it didn't run, so to any other they are left out, as
+	// they were before #9689.
+	serverBlocks bool
+	// asSent is set on a Messages request read to be built for a Messages
+	// upstream (parseTranslated): what Claude Code sent that the IR has no
+	// words for goes as it sent it, so its prompt cache reads the turn
+	// before (#9906). Its deferred tools keep defer_loading, and the
+	// DeferredToolPlaceholder goes where it was (placeholder,
+	// placeholderAt); its tool_addition, tool_removal and tool_reference
+	// blocks, and the tool_reference blocks of ToolSearch's results, go as
+	// they came (sealDeferred); a message of role system stays one; the
+	// system goes in its blocks, each mark where it was (systemAsSent),
+	// while what magpie made of it is still what it read (systemSaid); and
+	// magpie's advisor tool, when it runs the advisor, goes where Claude
+	// Code's was (advisorAt, advisorDeferred). Without them a tool that
+	// ToolSearch loaded was offered from the start, and the whole prompt
+	// written to the cache again at every load. Only the Messages builder
+	// reads them: any other API gets the request as before.
+	asSent          bool
+	systemAsSent    json.RawMessage
+	systemSaid      string
+	placeholder     json.RawMessage
+	placeholderAt   int
+	advisorAt       int
+	advisorDeferred bool
 	// signer, on a request built for chat completions, is the provider
 	// it goes to: a tool call's Gemini signature that provider gave goes
 	// back to it in extra_content, whatever its host (buildChat)
 	signer string
+	// replayReasoning is set on a Chat request built for a provider with
+	// ReplayReasoning: its history's thinking goes back in
+	// reasoning_content without changing what counts as wanting a
+	// placeholder (buildChat)
+	replayReasoning bool
 	// draws asks the model for images beside text: a drawing asked on
 	// Gemini's API of a model not named for images (drawCodeAssist).
 	draws bool
@@ -298,6 +374,8 @@ type Request struct {
 	// (render). A stream still carries them: the loop guard reads a
 	// stream as the client is sent it, and would miss a loop it isn't sent.
 	hideThoughts bool
+	// A streaming Chat client asking Gemini for argument fragments (#9072).
+	streamFunctionCallArguments bool
 
 	// strictSaid has a Chat request's tools say strict as each is set,
 	// false included, as OpenCode's own do: Zen's free tier
@@ -314,6 +392,11 @@ type Request struct {
 	// Claude Code (x-claude-code-agent-id) and Codex (collab_spawn) tell
 	// it, for a rule's subagent condition. Other agents don't say.
 	subagent bool
+	// sessioned: the agent named its session in a header (affinityID
+	// read one), so its rule keys are its own conversation's and not any
+	// that opens with the same words; a compaction's turn is carried
+	// over only then (carryCompacted)
+	sessioned bool
 
 	// systemParts: each block of the system prompt as the client sent it
 	// (Anthropic's system blocks, a system or developer message, Responses'
@@ -342,6 +425,16 @@ type Request struct {
 	ThinkOff  bool
 	Parallel  *bool // parallel tool calls allowed
 	WebSearch bool  // the client offered its provider's own web search
+	// OutputEffort is an Anthropic request's output_config.effort sent
+	// beside no thinking, or thinking off: how much the model spends on
+	// its whole reply, which a Claude that takes it reads with or without
+	// thinking (claudeTakesEffort). It doesn't ask the model to reason, so
+	// it is not Effort, which would turn thinking on, and it goes on to a
+	// Claude that takes it alone (#6621).
+	OutputEffort string
+	// WebSearchScoped is set when the client's web_search tool named
+	// allowed_domains or blocked_domains (search_deepseek.go).
+	WebSearchScoped bool
 	// GoogleTools are Gemini's own tools other than googleSearch (which
 	// is WebSearch) that the client offered, each one tool object as
 	// Google spells it — {"urlContext":{}}, {"codeExecution":{}},
@@ -427,6 +520,10 @@ type Request struct {
 	// envelope has no documented spelling of them, so they are not passed
 	// there.
 	GenConfig map[string]json.RawMessage
+	// GeminiServiceTier is an explicit Gemini serviceTier the client sent
+	// (parseGemini, #10851). Carried onto native Gemini/Vertex builds
+	// (geminiRequest) and never translated to other protocols or Code Assist.
+	GeminiServiceTier string
 	// Safeguards are the caller's safety context, opaque to the gateway.
 	Safeguards    json.RawMessage
 	SafeguardBeta string
@@ -476,10 +573,12 @@ type Request struct {
 	// arguments reach the client with the stitched CR dropped
 	// (tool_args_cr.go).
 	CR bool
-	// Free is, for a Gemini model, where each tool's objects of any
-	// fields are, by the tool's name: sent to it as JSON text, they
-	// reach the client read back (gemini_free_objects.go, #7363).
-	Free map[string][][]string
+	// Free is, for a Gemini model, each tool's free objects and untyped
+	// values, by its name: sent as JSON text, they reach the client read
+	// back with their original value kind (gemini_free_objects.go, #7363,
+	// #9073). nil once the reply comes from Gemini's own API or Code Assist,
+	// which are sent the schema whole.
+	Free map[string][]freeArgPath
 }
 
 // nsTool is a tool as a Responses client knows it: by its namespace and its
@@ -526,6 +625,14 @@ const (
 	// KAdvice: Claude Code's advisor run by magpie (advisor_serve.go), ID
 	// the call's, Text the advice, or Code its error_code
 	KAdvice
+	// KFetch: a page magpie's web_fetch read for the model
+	// (search_fetch_card.go), Text the call's input as JSON (the URL, and
+	// the offset and max_chars of a piece), Hits the page read,
+	// or Code its error_code
+	KFetch
+	// KServerBlock: raw upstream server-tool block JSON (Text) from API Name
+	// (sealAnthropic) for internal multi-round replay; never drawn to clients.
+	KServerBlock
 )
 
 // Event is one thing a streaming reply said.
@@ -569,6 +676,12 @@ type Event struct {
 	// said the request itself is at fault; its code and param go to a
 	// client answered whole (writeVendorError)
 	Said json.RawMessage
+	// VendorCode: for KError, the upstream's own code for an error that
+	// is no refusal (server_is_overloaded, rate_limit_exceeded,
+	// insufficient_quota), for the client's error to say as the vendor
+	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
+	// reply with a Code is not continued, nor booked by its Status
+	VendorCode string
 }
 
 // Usage counts tokens.
@@ -592,13 +705,18 @@ type Usage struct {
 	// (a plugin's magpie_cache_unknown), so a CacheRead of 0 is not a miss
 	cacheUnknown bool
 	// searches: the web searches the reply says its model ran with its
-	// provider's own tool (searchTally), for the request log's Web search
-	// rows; told nowhere else
+	// provider's own tool (searchTally, Claude Code's WebSearch), for the
+	// request log's Web search rows and Anthropic's server_tool_use
+	// (#5448, #9584)
 	searches int
 	// restart: the usage of a request that goes on with a reply another
 	// began (after): its prompt counts are the reply's from now on, a
 	// zero too, as what the earlier one counted is the reply's Deferred
 	restart bool
+	// reasoningContext: the reasoning.context a Responses reply's response
+	// named, "-" for a reasoning object naming none; "" for no reasoning
+	// object at all (reasoning_included.go)
+	reasoningContext string
 
 	Reasoning int `json:"reasoning"`
 	// Served: the model the vendor's reply says answered, when it named
@@ -627,8 +745,10 @@ type Usage struct {
 	// "" when it says none
 	Tier string `json:"tier,omitempty"`
 	// Deferred is what the reply counted of earlier requests of its
-	// conversation, which their own replies couldn't (cUsage's
-	// MagpieDeferred): billed with this one, never told as its prompt
+	// conversation or turn, which their own replies couldn't (cUsage's
+	// MagpieDeferred, Usage.after): billed with this one and told apart as
+	// magpie_deferred (billable, never context, #9584), never added to its
+	// prompt
 	Deferred *Usage `json:"deferred,omitempty"`
 	// Estimated is how much of the counts above is a plugin's estimate
 	// rather than its vendor's count (cUsage's MagpieEstimated,
@@ -751,6 +871,13 @@ func (p *promptCount) fit(u Usage, prompt int) Usage {
 
 func (u *Usage) add(v Usage) {
 	if v.restart {
+		// the same write said again without its split (Anthropic's
+		// message_delta names cache_creation_input_tokens alone) keeps
+		// the hour's part message_start said, or a 1h write is priced
+		// as a 5m one
+		if v.CacheWrite == u.CacheWrite && !v.cacheCreationReported {
+			v.CacheWrite1h = u.CacheWrite1h
+		}
 		u.Input, u.CacheRead, u.CacheWrite, u.CacheWrite1h = v.Input, v.CacheRead, v.CacheWrite, v.CacheWrite1h
 	}
 	if v.Input > 0 {
@@ -773,6 +900,9 @@ func (u *Usage) add(v Usage) {
 	u.searches = max(u.searches, v.searches)
 	if v.Reasoning > 0 {
 		u.Reasoning = v.Reasoning
+	}
+	if v.reasoningContext != "" {
+		u.reasoningContext = v.reasoningContext
 	}
 	if v.Served != "" {
 		u.Served = v.Served
@@ -831,11 +961,11 @@ type Result struct {
 // know what the reply contained so far.
 type collector struct {
 	res  Result
-	args strings.Builder // arguments of the open tool call
+	args textRope // arguments of the open tool call
 	// text is what the part at textAt-1 has had added to its text since,
 	// written into the part by flush: adding each delta to the part's
 	// string copied the whole reply so far every time
-	text   strings.Builder
+	text   textRope
 	textAt int
 	// fresh: a KThinkStart said the next reasoning is a block of its own
 	fresh bool
@@ -844,6 +974,7 @@ type collector struct {
 	errStatus int
 	errCode   string
 	errSaid   json.RawMessage
+	errVendor string // the vendor's own code (Event.VendorCode)
 	errResets time.Time
 }
 
@@ -880,7 +1011,7 @@ func (c *collector) grow(i int, s string) {
 func (c *collector) flush() {
 	if c.textAt > 0 {
 		c.res.Parts[c.textAt-1].Text = c.text.String()
-		c.text = strings.Builder{}
+		c.text.Reset()
 		c.textAt = 0
 	}
 }
@@ -969,6 +1100,7 @@ func (c *collector) add(ev Event) {
 		}
 	case KError:
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
+		c.errVendor = ev.VendorCode
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
@@ -978,6 +1110,12 @@ func (c *collector) add(ev Event) {
 	case KAdvice:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Advice, ID: ev.ID, Text: ev.Text, Name: ev.Code})
+	case KFetch:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: Fetch, Text: ev.Text, Hits: ev.Hits, Name: ev.Code})
+	case KServerBlock:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: ServerBlock, Sealed: json.RawMessage(ev.Text), SealedBy: ev.Name})
 	}
 	switch ev.Kind {
 	case KStart, KUsage, KError, KAlive:
@@ -1016,6 +1154,20 @@ func saidAnything(parts []Part) bool {
 	return false
 }
 
+// saidSomething is saidAnything with text that says nothing (blankText)
+// left out: a reply of a lone space that then failed in its stream
+// (aixjjxjfjffj on X) is the failure, told as one and asked again, as a
+// streamed one is (eventBlank), not a finished answer of a space.
+func saidSomething(parts []Part) bool {
+	for _, p := range parts {
+		if p.Kind == Thinking || p.Kind == Text && strings.TrimSpace(p.Text) == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // argsOf is a tool call's arguments as a JSON object, never empty.
 func argsOf(p Part) json.RawMessage {
 	if len(p.Args) == 0 || strings.TrimSpace(string(p.Args)) == "" {
@@ -1034,7 +1186,9 @@ func parseArgs(s string) json.RawMessage {
 	if s == "" {
 		return json.RawMessage("{}")
 	}
-	if json.Valid([]byte(s)) && strings.HasPrefix(s, "{") {
+	// checked where it lies: []byte(s) for json.Valid was a second copy
+	// of every call's arguments on every request a Chat client sent
+	if strings.HasPrefix(s, "{") && jsonCheck(unsafe.Slice(unsafe.StringData(s), len(s))) {
 		return json.RawMessage(s)
 	}
 	b, _ := json.Marshal(map[string]string{"input": s})
@@ -1158,6 +1312,7 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			Data   string `json:"data"`
 			Format string `json:"format"`
 		} `json:"input_audio"`
+		AudioURL string `json:"audio_url"` // Codex's
 	}
 	if len(raw) == 0 || raw[0] != '[' || decodeJSON(raw, &blocks) != nil {
 		return text, nil, nil
@@ -1191,8 +1346,8 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			// a tool's recording, as a Chat user's input_audio is read
 			// (chatParts): left out before, so Gemini answered without
 			// it (Parlevent_ on X)
-			if b.InputAudio.Data != "" {
-				audio = append(audio, Part{Kind: File, MediaType: audioType(b.InputAudio.Format), Data: b.InputAudio.Data})
+			if a, ok := audioPart(b.AudioURL, b.InputAudio.Data, b.InputAudio.Format); ok {
+				audio = append(audio, a)
 			}
 		}
 	}
@@ -1214,6 +1369,8 @@ func effortOf(s string) string {
 		return strings.ToLower(s)
 	case "ultra": // Codex's max, with its own agents to hand work to
 		return "max"
+	case "persistent": // Codex's, for a day's work on one task (fitEffort)
+		return "persistent"
 	}
 	// a vendor's own word for a level (Trae's light, extra_high), which
 	// an agent sends for a model listing it; fitted back to the model's
@@ -1250,12 +1407,35 @@ func ByStrength(efforts []string) []string {
 // Codex's ultra is no API's level, whatever a list says (ChatGPT's lists
 // it for Codex's picker; magpie offers it on Copilot's gpt-6.1-sol, #656):
 // it is sent as max, or the nearest the model has below it.
+//
+// Codex's persistent (GPT-6.3 Astra's, provider.OffersPersistent) stays
+// where the model lists it, and is sent as max, as ultra is, to one that
+// doesn't or whose levels aren't known: the strongest it has, not the
+// model's default.
 func fitEffort(want string, levels []string) string {
+	if want == "persistent" {
+		if slices.Contains(levels, want) {
+			return want
+		}
+		want = "max"
+	}
 	if want == "ultra" {
 		want = "max"
 		levels = slices.DeleteFunc(slices.Clone(levels), func(l string) bool { return l == "ultra" })
 	}
 	return catalog.NearestEffort(want, levels)
+}
+
+// responsesEffort is the level a Responses request's reasoning.effort
+// asks: "disabled" is the Responses API's word for Codex's persistent,
+// which Codex sends for it (codex-rs openai_models/reasoning_effort.rs),
+// and nothing else in that API. A Chat or Anthropic "disabled" stays no
+// level, as before.
+func responsesEffort(s string) string {
+	if strings.EqualFold(strings.TrimSpace(s), "disabled") {
+		return "persistent"
+	}
+	return effortOf(s)
 }
 
 // budgetOf is the Anthropic thinking budget for an effort level.
@@ -1267,7 +1447,7 @@ func budgetOf(effort string) int {
 		return 10000
 	case "high":
 		return 24000
-	case "xhigh", "max":
+	case "xhigh", "max", "persistent":
 		return 32000
 	}
 	return 10000

@@ -162,8 +162,20 @@ type held struct {
 // finishes after the next one has started.
 type window struct {
 	key   string
-	start int64  // the window's start as Unix seconds
+	start int64 // the window's start as Unix seconds
+	// the limit's Since to the nanosecond, 0 for none: a limit set or
+	// reset again in the same second starts a window of its own, which
+	// a request in flight in the one before doesn't hold (#6082)
+	since int64
 	scope string // the limit's models (access.Limit.Scope), "" for the whole key
+}
+
+func windowOf(keyID string, start time.Time, l *access.Limit) window {
+	var since int64
+	if !l.Since.IsZero() {
+		since = l.Since.UnixNano()
+	}
+	return window{slot(keyID), start.Unix(), since, l.Scope()}
 }
 
 var state = struct {
@@ -244,9 +256,13 @@ func Forget() {
 // Append writes rec to usage.jsonl and, for a key's call, counts it
 // against the key's window. The two happen together so a window read from
 // the file meanwhile counts the call once.
-func Append(rec usage.Record) {
+func Append(rec usage.Record) { AppendWith(rec, usage.Extra{}) }
+
+// AppendWith is Append for a row with an Extra to tell on its line
+// (usage.AppendWith).
+func AppendWith(rec usage.Record, x usage.Extra) {
 	if rec.CallerKeyID == "" {
-		usage.Append(rec)
+		usage.AppendWith(rec, x)
 		return
 	}
 	state.Lock()
@@ -254,7 +270,7 @@ func Append(rec usage.Record) {
 	if rec.Time.IsZero() {
 		rec.Time = time.Now()
 	}
-	usage.Append(rec)
+	usage.AppendWith(rec, x)
 	if !counts(rec) {
 		return
 	}
@@ -281,14 +297,16 @@ func Append(rec usage.Record) {
 type Status struct {
 	Period string `json:"period"`
 	// Days is a "days" period's cycle, Hours an "hours" one's
-	Days     int       `json:"days,omitempty"`
-	Hours    int       `json:"hours,omitempty"`
-	Start    time.Time `json:"start"`
-	Reset    time.Time `json:"reset"`
-	Calls    int       `json:"calls"`
-	Tokens   int64     `json:"tokens"`
-	Cost     float64   `json:"cost"`
-	Unpriced int       `json:"unpriced,omitempty"`
+	Days  int `json:"days,omitempty"`
+	Hours int `json:"hours,omitempty"`
+	// Monthly is a "month" limit's own reset, nil for the 1st's
+	Monthly  *access.MonthlyReset `json:"monthly,omitempty"`
+	Start    time.Time            `json:"start"`
+	Reset    time.Time            `json:"reset"`
+	Calls    int                  `json:"calls"`
+	Tokens   int64                `json:"tokens"`
+	Cost     float64              `json:"cost"`
+	Unpriced int                  `json:"unpriced,omitempty"`
 	// InFlight requests, and the tokens and cost they are reserved at
 	InFlight     int     `json:"inFlight,omitempty"`
 	Reserved     int64   `json:"reserved,omitempty"`
@@ -303,6 +321,9 @@ type Status struct {
 	CostLeft   float64 `json:"costLeft"`
 	// Spent: the key is refused until Reset
 	Spent bool `json:"spent"`
+	// Issuer: this status in /v1/magpie/limit's limits is from the key's
+	// issuer, not the key's own limits (#10948).
+	Issuer bool `json:"issuer,omitempty"`
 	// Account and AccountWindow are an "account" limit's window
 	// (access.Limit); ResetUnknown says its reset isn't known now, and
 	// Reset is zero.
@@ -375,7 +396,7 @@ func windowsAt(ls []*access.Limit, now time.Time) (starts, resets []time.Time, s
 }
 
 func status(keyID string, l *access.Limit, s *sums, h *held, reset time.Time, u share) Status {
-	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced,
+	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Monthly: l.Monthly, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced,
 		TokenLimit: l.Tokens, CostLimit: l.Cost, CacheReads: l.CacheReads, Models: l.Models,
 		Account: l.Account, AccountWindow: l.AccountWindow, ResetUnknown: reset.IsZero()}
 	if l.UsedPct > 0 {
@@ -503,7 +524,7 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 			start, reset := l.Window(now)
 			resets[i] = append(resets[i], reset)
 			shares[i] = append(shares[i], shareOf(l, now))
-			w := window{slot(k.ID), start.Unix(), l.Scope()}
+			w := windowOf(k.ID, start, l)
 			x := seen[w]
 			if x == nil {
 				x = &want{w: w}
@@ -512,9 +533,9 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 					x.prefix.models = scopeModels(l)
 				}
 				kept.Lock()
-				// window keys a start by its second: what was kept is
-				// another limit's when that one started in the same
-				// second (a 10-day limit made a 5-hour one at once)
+				// window keys a start by its second: what was kept can
+				// be of another start in that second (an account's
+				// window read again)
 				if e, ok := kept.of[w]; ok && e.prefix.start.Equal(start) {
 					x.prefix, x.cur = e.prefix, e.cur
 				}
@@ -830,7 +851,7 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	if len(ls) == 0 {
 		return func() {}, nil
 	}
-	heldAt := func(i int) *held { return state.held[window{slot(who.KeyID), starts[i].Unix(), ls[i].Scope()}] }
+	heldAt := func(i int) *held { return state.held[windowOf(who.KeyID, starts[i], ls[i])] }
 	// every limit is asked: of those with nothing left, the one that
 	// resets last is the one the client is told, as it is refused until then
 	for i, l := range ls {
@@ -859,7 +880,7 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	}
 	var holds []hold
 	for i, l := range ls {
-		k := window{slot(who.KeyID), starts[i].Unix(), l.Scope()}
+		k := windowOf(who.KeyID, starts[i], l)
 		j := slices.IndexFunc(holds, func(x hold) bool { return x.k == k })
 		if j < 0 {
 			s := ss[i]
@@ -968,7 +989,7 @@ func spentOf(who access.Identity, now time.Time) []access.SpentScope {
 	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, (*access.Limit).Scoped)
 	var out []access.SpentScope
 	for i, l := range ls {
-		s, h := ss[i], state.held[window{slot(who.KeyID), starts[i].Unix(), l.Scope()}]
+		s, h := ss[i], state.held[windowOf(who.KeyID, starts[i], l)]
 		var ht int64
 		var hc float64
 		if h != nil {

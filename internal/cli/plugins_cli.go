@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
@@ -160,9 +162,10 @@ func pluginCmd(args []string) error {
 		if len(rest) == 2 {
 			method = rest[1]
 		}
-		// agy-cli's risk, as `accounts add` says it (WdBlink_ on X)
+		// agy-cli's risk, as `accounts add` says it (WdBlink_ on X), and
+		// the one a plugin declares for its provider (#9171), by magpie's id
 		if pp, err := pluginProvider(ctx, rest[0]); err == nil {
-			if err := askRisk(pp.ID); err != nil {
+			if err := askRisk(provider.PluginID(pp.ID)); err != nil {
 				return err
 			}
 		}
@@ -331,6 +334,9 @@ func listPlugins(ctx context.Context, asJSON bool) error {
 		}
 		if p, _ := plugin.PrivacyModels(plugin.Target(e.Spec)); p != nil {
 			fmt.Println("  " + muted.Render("local privacy models"))
+		}
+		if r, _ := plugin.PrivacyRules(plugin.Target(e.Spec)); r != nil {
+			fmt.Println("  " + muted.Render("privacy rules"))
 		}
 		for _, p := range ps {
 			if p.Spec != e.Spec {
@@ -621,6 +627,46 @@ var pluginSignInCLI = struct {
 	install func(ctx context.Context, id string) error
 }{provider.PluginCLIMissing, provider.InstallPluginCLI}
 
+// installTicker prints how far a CLI's download is, a line each tenth
+// of it (each 10 MB when its size isn't known), so `magpie plugin login`
+// in a container's log shows it moving (tmr11235 on X).
+func installTicker(w io.Writer) func(done, total int64) {
+	var mu sync.Mutex
+	step := int64(-1)
+	return func(done, total int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		at := done / (10 * 1000 * 1000)
+		if total > 0 {
+			at = done * 10 / total
+		}
+		if at == step {
+			return
+		}
+		step = at
+		if total > 0 {
+			fmt.Fprintf(w, "  %s of %s\n", sizeText(done), sizeText(total))
+		} else {
+			fmt.Fprintf(w, "  %s\n", sizeText(done))
+		}
+	}
+}
+
+// sizeText is n bytes as the GUI writes them (fmtBytes in app.js).
+func sizeText(n int64) string {
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	f := float64(n)
+	i := 0
+	for f >= 1000 && i < len(units)-1 {
+		f /= 1000
+		i++
+	}
+	if i > 0 && f < 10 {
+		return fmt.Sprintf("%.1f %s", f, units[i])
+	}
+	return fmt.Sprintf("%.0f %s", f, units[i])
+}
+
 // pluginLogin signs in to a plugin's provider as OpenCode's `auth login`
 // does: the method, its questions, then a browser (and a code pasted
 // back) or a key.
@@ -641,23 +687,24 @@ type loginOpts struct {
 	account string
 }
 
-// pluginAccount is the account of pp that name names: its user, as the
-// accounts list names it, or its key. An error lists them when none is.
-func pluginAccount(pp plugin.Provider, name string) (string, error) {
+// pluginAccount is the account of pp that name names (its user, as the
+// accounts list names it, or its key): that user and its key. An error
+// lists them when none is.
+func pluginAccount(pp plugin.Provider, name string) (string, string, error) {
 	var users []string
 	for _, a := range pp.Accounts {
 		user := provider.PluginUser(plugin.Saved{Provider: pp.ID, Account: a.Key})
 		if strings.EqualFold(user, name) || a.Key == name {
-			return user, nil
+			return user, a.Key, nil
 		}
 		if user != "" {
 			users = append(users, user)
 		}
 	}
 	if len(users) == 0 {
-		return "", fmt.Errorf("%s has no account %q: none is signed in", pp.Name, name)
+		return "", "", fmt.Errorf("%s has no account %q: none is signed in", pp.Name, name)
 	}
-	return "", fmt.Errorf("%s has no account %q: its accounts are %s", pp.Name, name, strings.Join(users, ", "))
+	return "", "", fmt.Errorf("%s has no account %q: its accounts are %s", pp.Name, name, strings.Join(users, ", "))
 }
 
 func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error {
@@ -668,9 +715,11 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 	if len(pp.Methods) == 0 {
 		return fmt.Errorf("%s's plugin has no way to sign in", pp.Name)
 	}
-	target := ""
+	// target is the account as the list names it, again its key: the
+	// sign-in is kept there when it is that account, under that name
+	target, again := "", ""
 	if o.account != "" {
-		if target, err = pluginAccount(pp, o.account); err != nil {
+		if target, again, err = pluginAccount(pp, o.account); err != nil {
 			return err
 		}
 	}
@@ -704,7 +753,7 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 		if name := pluginSignInCLI.missing(pp.ID); name != "" {
 			fmt.Println(amber.Render("!"), name, "isn't installed here: "+pp.Name+" signs in through it. Installing it, as its vendor's installer does…")
 			// through the proxy the sign-in and the provider's requests take
-			if err := pluginSignInCLI.install(provider.Via(ctx, provider.PluginID(pp.ID)), pp.ID); err != nil {
+			if err := pluginSignInCLI.install(provider.WithInstallProgress(provider.Via(ctx, provider.PluginID(pp.ID)), installTicker(os.Stdout)), pp.ID); err != nil {
 				return err
 			}
 			fmt.Println(green.Render("✓"), name, "installed")
@@ -752,11 +801,11 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 				return err
 			}
 		}
-		if saved, err = plugin.APIKey(ctx, pp.ID, m, inputs, key, plugin.NewAccount); err != nil {
+		if saved, err = plugin.APIKeyAgain(ctx, pp.ID, m, inputs, key, again); err != nil {
 			return err
 		}
 	} else {
-		a, err := plugin.Authorize(ctx, pp.ID, m, inputs, plugin.NewAccount)
+		a, err := plugin.AuthorizeAgain(ctx, pp.ID, m, inputs, again)
 		if err != nil {
 			return err
 		}
@@ -1035,9 +1084,14 @@ func pluginAutoUpdate(name string, set []string) error {
 		return fmt.Errorf("no plugin %q", name)
 	}
 	e := l.Plugins[i]
+	// the choice, else magpie's default, on or off the plugin: a turned
+	// off one said off whatever was set (jjiabdhhdhjiann on X)
 	state, how := "off", "you update it"
-	if plugin.AutoUpdates(e) {
+	if plugin.AutoUpdateWanted(e) {
 		state, how = "on", "magpie updates it by itself within the hour"
+		if e.Off {
+			how = "magpie updates it by itself within the hour once it is turned on; it is off now"
+		}
 	}
 	if e.AutoUpdate == "" {
 		how += ", magpie's default"

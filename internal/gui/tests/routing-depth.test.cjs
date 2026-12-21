@@ -87,7 +87,10 @@ async function open(t, engine, lang, width = 1100) {
   const ready = async () => {
     await page.goto("http://magpie.test/?view=routing");
     await page.locator(".rt-accts li.rt-sub").first().waitFor();
-    await page.waitForFunction(() => document.querySelector(".rt-accts li.rt-fold em")?.textContent.trim());
+    // drawn once the route has been read: the row that answered it is lit
+    // (a fold of accounts all free to take requests says nothing beside
+    // its count, chen on Discord)
+    await page.waitForFunction(() => document.querySelector(".rt-accts li.on"));
   };
   await ready();
   const send = (...routes) => {
@@ -132,7 +135,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await menu.waitFor();
           assert.equal(await b.getAttribute("aria-expanded"), "true");
           assert.equal(await menu.locator(".pm-head").textContent(), await say("Expand routes to"));
-          assert.deepEqual(await menu.locator(".pm-name").allTextContents(), [await say("Automatic"), await say("Models"), await say("Accounts"), await say("Bars show the shortest window")]);
+          assert.deepEqual(await menu.locator(".pm-name").allTextContents(), [await say("Automatic"), await say("Models"), await say("Accounts"), await say("Bars show the shortest window"), await say("Fold accounts from")]);
           // inside the window, whatever its width
           const box = await menu.boundingBox();
           assert.ok(box.x >= 0 && box.x + box.width <= width, `menu at ${box.x}+${box.width}`);

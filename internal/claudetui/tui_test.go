@@ -21,6 +21,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/testenv"
 	"github.com/yetone/magpie/internal/tuidrive"
 )
 
@@ -34,6 +35,10 @@ func TestMain(m *testing.M) {
 		// FAKE_IMAGE_PAD: imagePad, as another system's
 		if pad := os.Getenv("FAKE_IMAGE_PAD"); pad != "" {
 			imagePad, _ = strconv.Atoi(pad)
+		}
+		// FAKE_SENT_WAIT: sentWait, Enter's spacing in send
+		if d, err := time.ParseDuration(os.Getenv("FAKE_SENT_WAIT")); err == nil {
+			sentWait = d
 		}
 		// FAKE_TYPED: typedHead and typedTail, in bytes
 		if h, t, ok := strings.Cut(os.Getenv("FAKE_TYPED"), ","); ok {
@@ -49,7 +54,17 @@ func TestMain(m *testing.M) {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	// the tests run in a home of their own, never the user's: Bun, which
+	// TestTapPutsTheGuardFilesSafeguards runs, writes its transpiler cache
+	// under the home's .bun or $XDG_CACHE_HOME/bun
+	os.Exit(testenv.Run(m))
+}
+
+// The package's tests run in testenv's home, never the user's (#5248).
+func TestRunsInAHomeOfItsOwn(t *testing.T) {
+	if home := os.Getenv(testenv.Marker); home == "" || os.Getenv("HOME") != home {
+		t.Fatal("TestMain left the tests in the user's own home")
+	}
 }
 
 // trustScreen is how Claude Code 2.1.329 first draws its trust question,
@@ -444,7 +459,8 @@ func fakeClaude(args []string) {
 	var mu sync.Mutex
 	var typed, drawn, paste strings.Builder
 	pasting, taking, pasted := false, false, 0
-	pastes := 0 // the message's pastes so far
+	pastes := 0    // the message's pastes so far
+	swallowed := 0 // Enters swallowed (FAKE_SWALLOW)
 	take := func(text, draw string) {
 		typed.WriteString(text)
 		drawn.WriteString(draw)
@@ -552,6 +568,19 @@ func fakeClaude(args []string) {
 		if taking {
 			mu.Unlock()
 			continue
+		}
+		// FAKE_SWALLOW: that many Enters ("all": every one) are taken
+		// as part of a paste still being taken in, as a slow machine's
+		// Claude Code takes them (#6126); "exit": it ends on the first
+		if sw := os.Getenv("FAKE_SWALLOW"); sw != "" {
+			if sw == "exit" {
+				os.Exit(3)
+			}
+			if n, err := strconv.Atoi(sw); sw == "all" || err == nil && swallowed < n {
+				swallowed++
+				mu.Unlock()
+				continue
+			}
 		}
 		line := typed.String()
 		asTyped := line // what the transcript records, as Claude Code does (fakeUserRow)
@@ -785,7 +814,7 @@ func TestShimTurnsInteractive(t *testing.T) {
 			t.Errorf("the interactive Claude Code was given %s: %q", no, got)
 		}
 	}
-	for _, yes := range []string{"--no-chrome", "mcp__magpie,WebSearch", "--session-id", "high"} {
+	for _, yes := range []string{"--no-chrome", "mcp__" + MCPServer + ",WebSearch", "--session-id", "high"} {
 		if !slices.Contains(got, yes) {
 			t.Errorf("the interactive Claude Code wasn't given %s: %q", yes, got)
 		}
@@ -937,6 +966,46 @@ func TestShimCutMessageIsUnpastable(t *testing.T) {
 		if r := short[2]; r["type"] != "result" || r["is_error"] != false {
 			t.Fatalf("%.20q ended %v, want answered", msg, short)
 		}
+	}
+}
+
+// A message whose Enters Claude Code takes as part of a paste it still
+// takes in is sent all the same: send presses Enter for longer than four
+// tries (sentTries). The window was 4 x 3s whatever the paste weighed, and
+// a 256KB whole-conversation paste, or a 7-line one on a slow ARM64 box,
+// ended in a 502 (#6126).
+func TestShimSendsWhileAPasteIsTakenIn(t *testing.T) {
+	msg := "S-HEAD " + strings.Repeat("filler words ", 400) + " S-TAIL"
+	out := runShim(t, []string{"FAKE_SWALLOW=6", "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "S-TAIL") {
+		t.Fatalf("a message sent on its seventh Enter ended %v, want answered", out)
+	}
+}
+
+// A message Claude Code never sends, or ends on, ends the turn in an
+// error that begins Unpastable, which the bridge asks again as claude -p:
+// it was an exit with no result, a 502 whose error ended in the prompt's
+// own words, a diff the user had pasted (alien_jambob on X). The error
+// says what happened and none of the message.
+func TestShimUntakenMessageIsUnpastable(t *testing.T) {
+	msg := "diff --git a/internal/maintenance/backup/section_test.go\n" + strings.Repeat("+	t.Run(PRIVATE-WORDS)\n", 60)
+	for _, c := range []struct{ name, swallow, why string }{
+		{"never sent", "all", "Claude Code did not take the message: 2 KB pasted, Enter pressed 15 times"},
+		{"ended on Enter", "exit", "Claude Code ended (exit status 3) while a 2 KB message was pasted into its prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_SWALLOW=" + c.swallow, "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 2)
+			r := out[1]
+			said := fmt.Sprint(r["result"])
+			if r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(said, Unpastable+c.why) {
+				t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable+c.why)
+			}
+			for _, w := range []string{"PRIVATE", "section_test", "diff --git", "Pasted text"} {
+				if strings.Contains(said, w) {
+					t.Errorf("the error tells the message's words (%q): %s", w, said)
+				}
+			}
+		})
 	}
 }
 
@@ -1214,7 +1283,7 @@ func TestShimNeverPrints(t *testing.T) {
 func TestShimFirstMessageWaitsForTools(t *testing.T) {
 	listed := filepath.Join(t.TempDir(), "listed")
 	cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"magpie": map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
+		MCPServer: map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
 	}})
 	args := slices.Clone(pArgs)
 	args[slices.Index(args, "--mcp-config")+1] = string(cfg)
@@ -1597,25 +1666,24 @@ func TestShimPastesTheMiddleOfAHugeMessage(t *testing.T) {
 func TestPasteable(t *testing.T) {
 	for _, c := range []struct {
 		in   string
-		busy bool
 		want string
 	}{
-		{"hello", false, "hello"},
-		{"/help", false, "\n/help"},
-		{"  !ls", false, "\n!ls"},
-		{"# note", true, userMark + "# note"},
-		{"a\r\nb\x1b[201~c", false, "a\nb[201~c"},
-		{"x / y", true, "x / y"},
-		{"\u200f/help", false, "\n/help"},
-		{"\u061c!run", false, "\n!run"},
-		{"\u202a# note\u202c", false, "\n# note"},
-		{"\u2067&task\u2069", false, "\n&task"},
-		{"a\u200bb 👩\u200d💻", false, "a\u200bb 👩\u200d💻"},
-		{"a\u0085b\u009bc", false, "abc"},
-		{"a\u2028b\u2029c", false, "a\nb\nc"},
+		{"hello", "hello"},
+		{"/help", userMark + "/help"},
+		{"  !ls", userMark + "!ls"},
+		{"# note", userMark + "# note"},
+		{"a\r\nb\x1b[201~c", "a\nb[201~c"},
+		{"x / y", "x / y"},
+		{"\u200f/help", userMark + "/help"},
+		{"\u061c!run", userMark + "!run"},
+		{"\u202a# note\u202c", userMark + "# note"},
+		{"\u2067&task\u2069", userMark + "&task"},
+		{"a\u200bb 👩\u200d💻", "a\u200bb 👩\u200d💻"},
+		{"a\u0085b\u009bc", "abc"},
+		{"a\u2028b\u2029c", "a\nb\nc"},
 	} {
-		if got := pasteable(c.in, c.busy); got != c.want {
-			t.Errorf("pasteable(%q, %v) = %q, want %q", c.in, c.busy, got, c.want)
+		if got := pasteable(c.in); got != c.want {
+			t.Errorf("pasteable(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
@@ -1664,7 +1732,7 @@ func TestTranslatorAPIError(t *testing.T) {
 func TestTranslatorTellsTheRowsUUID(t *testing.T) {
 	l := &lines{}
 	tr := newTranslator(l)
-	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__magpie__Read","input":{}}]}}`))
+	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__tools__Read","input":{}}]}}`))
 	if len(l.out) != 1 || l.out[0]["uuid"] != "row-1" {
 		t.Fatalf("got %v", l.out)
 	}

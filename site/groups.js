@@ -17,7 +17,9 @@
 //   - DELETE /api/groups/<id>, with the token (or the site's admin token,
 //     SHARE_ADMIN, for a group reported), takes it down for good.
 //   - GET /api/groups/<id> is one, with its users and likes; GET
-//     /api/groups?sort=top|new&q=&page= the listed ones, a page at a time;
+//     /api/groups?sort=top|hot|liked|new&q=&page= the listed ones, a page
+//     at a time: the most used this week, the most new users and likes
+//     this week, the most liked, or the newest first;
 //     GET /api/groups?ids=a,b the version of each of these, listed or not,
 //     for the app to tell an imported group's author changed it.
 //   - POST /api/groups/report {id, groups} is the app's daily report of
@@ -74,19 +76,46 @@ const SCHEMA = [
   "CREATE INDEX IF NOT EXISTS group_likes_gid ON group_likes (gid)",
   "CREATE TABLE IF NOT EXISTS asks (who TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (who, hour))",
 ];
-// the tables are made once an isolate, for each database it is given
-const made = new WeakMap();
-function schema(db) {
-  if (!made.has(db))
-    made.set(
-      db,
-      db.batch(SCHEMA.map((s) => db.prepare(s))).catch((e) => {
-        made.delete(db);
-        throw e;
-      }),
-    );
-  return made.get(db);
+// columns added since the tables were made: the day a user first
+// reported a group and the day a like was given, for Most popular. Rows
+// from before have neither (NULL): popular counts them only for a group
+// shared in the last week, all of whose users and likes are that new.
+const COLUMNS = [
+  ["group_uses", "first", "TEXT"],
+  ["group_likes", "day", "TEXT"],
+];
+// addColumns adds each of cols ([table, column, type]) a table lacks
+export async function addColumns(db, cols) {
+  const have = {};
+  for (const [table, c, type] of cols) {
+    have[table] ??= new Set(((await db.prepare(`PRAGMA table_info(${table})`).all()).results || []).map((r) => r.name));
+    if (have[table].has(c)) continue;
+    try {
+      await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${c} ${type}`).run();
+    } catch (e) {
+      // another request added it first
+      if (!/duplicate column/i.test(String(e?.message))) throw e;
+    }
+  }
 }
+// madeOnce runs make for db until one run of it has finished, then never
+// again in this isolate. A run still going is never handed to a later
+// request: Workers drop a promise that settles after the request that made
+// it has ended (its reader hung up mid-setup), and every request awaiting
+// it then fails with error 1101, for as long as the isolate lives. Runs at
+// the same time are safe, since make only adds what isn't there.
+export async function madeOnce(done, db, make) {
+  if (done.has(db)) return;
+  await make();
+  done.add(db);
+}
+
+// the tables are made once an isolate, for each database it is given
+const made = new WeakSet();
+const schema = (db) => madeOnce(made, db, async () => {
+  await db.batch(SCHEMA.map((s) => db.prepare(s)));
+  await addColumns(db, COLUMNS);
+});
 
 export function json(body, status = 200, cache = "no-store") {
   return new Response(JSON.stringify(body), {
@@ -203,6 +232,23 @@ async function read(req) {
 
 // counted is each group's users this week and its likes
 const COUNTED = `(SELECT COUNT(*) FROM group_uses u WHERE u.gid = g.id AND u.day >= ?1) AS uses, (SELECT COUNT(*) FROM group_likes l WHERE l.gid = g.id) AS likes`;
+// popular is how many began to use a group or liked it in the week to
+// ?1, the day a week ago; a row from before the days were kept is as new
+// as its group when the group was shared since then
+const popular = (now) => {
+  const fresh = `g.created >= ${Math.floor(now - WEEK)}`;
+  return `(SELECT COUNT(*) FROM group_uses u WHERE u.gid = g.id AND u.day >= ?1 AND (u.first >= ?1 OR (u.first IS NULL AND ${fresh}))) + (SELECT COUNT(*) FROM group_likes l WHERE l.gid = g.id AND (l.day >= ?1 OR (l.day IS NULL AND ${fresh}))) AS hot`;
+};
+// ORDER is each sort's order: the most used this week, the most new
+// users and likes this week, the most liked, the newest
+const ORDER = {
+  top: "uses DESC, likes DESC, g.updated DESC",
+  hot: "hot DESC, uses DESC, likes DESC, g.created DESC",
+  liked: "likes DESC, uses DESC, g.updated DESC",
+  new: "g.created DESC",
+};
+// SORTS are the sorts a list is asked in; any other is top
+export const SORTS = Object.keys(ORDER);
 
 function parsed(body) {
   try {
@@ -212,8 +258,8 @@ function parsed(body) {
   }
 }
 
-// listed is a page of the listed groups, the most used or the newest
-// first, matching q if there is one
+// listed is a page of the listed groups in sort's order (ORDER),
+// matching q if there is one
 export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = Date.now()) {
   const args = [day(now - WEEK)];
   let where = "g.public = 1";
@@ -221,9 +267,9 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
     args.push("%" + q.toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c) + "%");
     where += " AND (lower(g.title) LIKE ?2 ESCAPE '\\' OR lower(g.description) LIKE ?2 ESCAPE '\\' OR g.models LIKE ?2 ESCAPE '\\')";
   }
-  const order = sort === "new" ? "g.created DESC" : "uses DESC, likes DESC, g.updated DESC";
+  const order = ORDER[sort] || ORDER.top;
   const { results } = await db
-    .prepare(`SELECT g.id, g.title, g.description, g.author, g.version, g.updated, g.created, g.body, ${COUNTED} FROM groups g WHERE ${where} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${page * PER_PAGE}`)
+    .prepare(`SELECT g.id, g.title, g.description, g.author, g.version, g.updated, g.created, g.body, ${COUNTED}${sort === "hot" ? ", " + popular(now) : ""} FROM groups g WHERE ${where} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${page * PER_PAGE}`)
     .bind(...args)
     .all();
   const more = results.length > PER_PAGE;
@@ -258,7 +304,7 @@ async function one(db, id, now) {
 // the list's query, as read: sort, q and page, cleaned
 function query(url) {
   const p = url.searchParams;
-  const sort = p.get("sort") === "new" ? "new" : "top";
+  const sort = SORTS.includes(p.get("sort")) ? p.get("sort") : "top";
   const q = (p.get("q") || "").replace(/[\0-\x1f\x7f]/g, "").trim().slice(0, MAX_QUERY);
   const page = Math.min(Math.max(parseInt(p.get("page") || "0", 10) || 0, 0), 1000);
   return { sort, q, page };
@@ -400,7 +446,7 @@ async function report(req, db, now) {
       ? db.prepare(`DELETE FROM group_uses WHERE device = ?1 AND gid NOT IN (${have.map((_, i) => "?" + (i + 2)).join(", ")})`).bind(b.id, ...have)
       : db.prepare("DELETE FROM group_uses WHERE device = ?1").bind(b.id),
     ...have.map((g) =>
-      db.prepare("INSERT INTO group_uses (device, gid, day) VALUES (?1, ?2, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, g, today),
+      db.prepare("INSERT INTO group_uses (device, gid, day, first) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, g, today),
     ),
   ];
   await db.batch(steps);
@@ -420,10 +466,10 @@ async function like(req, db, now) {
     b.on === false
       ? [db.prepare("DELETE FROM group_likes WHERE device = ?1 AND gid = ?2").bind(b.id, b.group)]
       : [
-          db.prepare("INSERT OR IGNORE INTO group_likes (device, gid) VALUES (?1, ?2)").bind(b.id, b.group),
+          db.prepare("INSERT OR IGNORE INTO group_likes (device, gid, day) VALUES (?1, ?2, ?3)").bind(b.id, b.group, day(now)),
           ...(b.web === true
             ? []
-            : [db.prepare("INSERT INTO group_uses (device, gid, day) VALUES (?1, ?2, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, b.group, day(now))]),
+            : [db.prepare("INSERT INTO group_uses (device, gid, day, first) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, b.group, day(now))]),
         ],
   );
   const row = await db.prepare("SELECT COUNT(*) AS n FROM group_likes WHERE gid = ?1").bind(b.group).first();
@@ -454,6 +500,10 @@ const T = {
   en: {
     open: "Open in magpie", download: "Don’t have magpie? Download it", by: "by {}", models: "Models", matches: "Matches", routing: "Routing", rules: "Rules",
     when: "When", otherwise: "Always", tokens: "≥ {} tokens", images: "with images", effort: "reasoning ≥ {}", anyEffort: "any reasoning", compact: "compacting",
+    tokensOp: "{op} {n} tokens", effortLte: "reasoning ≤ {}", effortOn: "reasoning on", effortOff: "reasoning is off", effortIs: "reasoning is {}", effortNot: "reasoning is not {}",
+    notAgent: "not {}", subagent: "sent by a subagent", notSubagent: "not sent by a subagent", inFolders: "in {}", notInFolders: "not in {}",
+    textCond: { message: "message {op} “{text}”", system: "system prompt {op} “{text}”", last: "last user message {op} “{text}”" },
+    textOps: { contains: "contains", excludes: "doesn’t have", starts: "starts with", matches: "matches" },
     uses: "{} using it", likes: "{} likes", text: "Copy as text", copy: "Copy", copied: "Copied", report: "Report", like: "Like",
     fine: "magpie shows what it adds, and which of these models you have, before it adds anything.",
     more: "More routing groups", gone: "This routing group isn’t shared any more.",
@@ -464,6 +514,10 @@ const T = {
   zh: {
     open: "在 magpie 中打开", download: "还没有 magpie？下载", by: "作者 {}", models: "模型", matches: "匹配", routing: "路由", rules: "规则",
     when: "当", otherwise: "总是", tokens: "≥ {} tokens", images: "带图片", effort: "推理 ≥ {}", anyEffort: "任意推理", compact: "压缩对话时",
+    tokensOp: "{op} {n} tokens", effortLte: "推理 ≤ {}", effortOn: "推理开启", effortOff: "推理关闭", effortIs: "推理是 {}", effortNot: "推理不是 {}",
+    notAgent: "不是 {}", subagent: "子代理发出", notSubagent: "不是子代理发出", inFolders: "在 {} 中", notInFolders: "不在 {} 中",
+    textCond: { message: "消息{op}“{text}”", system: "系统提示词{op}“{text}”", last: "最后一条用户消息{op}“{text}”" },
+    textOps: { contains: "包含", excludes: "不包含", starts: "开头是", matches: "匹配" },
     uses: "{} 人在用", likes: "{} 赞", text: "复制为文字", copy: "复制", copied: "已复制", report: "举报", like: "赞",
     fine: "magpie 会先列出要添加的内容，以及其中哪些模型你已经有了，再添加。",
     more: "更多路由组", gone: "这个路由组已不再分享。",
@@ -474,6 +528,10 @@ const T = {
   ja: {
     open: "magpie で開く", download: "magpie をお持ちでない方はダウンロード", by: "作成者 {}", models: "モデル", matches: "マッチ", routing: "ルーティング", rules: "ルール",
     when: "条件", otherwise: "常に", tokens: "≥ {} トークン", images: "画像あり", effort: "推論 ≥ {}", anyEffort: "推論あり", compact: "会話の圧縮時",
+    tokensOp: "{op} {n} トークン", effortLte: "推論 ≤ {}", effortOn: "推論オン", effortOff: "推論オフ", effortIs: "推論が {}", effortNot: "推論が {} 以外",
+    notAgent: "{} 以外", subagent: "サブエージェントから", notSubagent: "サブエージェント以外から", inFolders: "{} 内", notInFolders: "{} 以外",
+    textCond: { message: "メッセージが「{text}」{op}", system: "システムプロンプトが「{text}」{op}", last: "最後のユーザーメッセージが「{text}」{op}" },
+    textOps: { contains: "を含む", excludes: "を含まない", starts: "で始まる", matches: "にマッチ" },
     uses: "{} 人が使用中", likes: "{} いいね", text: "テキストとしてコピー", copy: "コピー", copied: "コピーしました", report: "報告", like: "いいね",
     fine: "magpie は追加する前に、内容とお持ちのモデルを表示します。",
     more: "他のルーティンググループ", gone: "このルーティンググループは共有されていません。",
@@ -530,7 +588,7 @@ export function langOf(req) {
 }
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const fill = (s, v) => s.replace("{}", v);
+const fill = (s, v) => s.replace("{}", () => String(v));
 
 // chain is the members in order, with arrows when the group goes down them
 // in order, or dots when it spreads over them
@@ -589,25 +647,96 @@ function gist(s) {
   return m ? [m[1], s.slice(m[0].length)] : [s, ""];
 }
 
+const TOKEN_OPS = { gte: "≥", gt: ">", lt: "<", lte: "≤" };
+const MAX_WHERE_TEXT = 48;
+
+function clipText(s, max) {
+  const chars = [...s];
+  return chars.length > max ? chars.slice(0, max).join("") + "…" : s;
+}
+
+// whereText formats one condition from r.where as [short, full]; full is
+// non-empty only when a long text or regex was folded so opening the row
+// shows it whole (#10283).
+function whereText(c, t) {
+  if (!c || typeof c !== "object") return ["", ""];
+  const field = typeof c.field === "string" ? c.field.trim().toLowerCase() : "";
+  const op = typeof c.op === "string" ? c.op.trim().toLowerCase() : "";
+  const val = c.value == null ? "" : String(c.value).trim();
+  if (!field && !op && !val) return ["", ""];
+  switch (field) {
+    case "tokens": {
+      const num = val !== "" ? Number(val) : NaN;
+      const n = Number.isFinite(num) ? num.toLocaleString("en") : val;
+      if (!n) break;
+      return [t.tokensOp.replace("{op}", () => TOKEN_OPS[op] || op).replace("{n}", () => n), ""];
+    }
+    case "effort": {
+      const v = val.toLowerCase();
+      if (!v) break;
+      if (op === "gte") return [fill(t.effort, v), ""];
+      if (op === "lte") return [fill(t.effortLte, v), ""];
+      if (v === "off" || v === "on") return [(op === "not") === (v === "on") ? t.effortOff : t.effortOn, ""];
+      return [fill(op === "not" ? t.effortNot : t.effortIs, v), ""];
+    }
+    case "agent": {
+      const agents = val.split(/[,|\s]+/).filter(Boolean).join(" / ");
+      if (!agents) break;
+      return [op === "not" ? fill(t.notAgent, agents) : agents, ""];
+    }
+    case "subagent":
+      return [op === "not" ? t.notSubagent : t.subagent, ""];
+    case "message":
+    case "system":
+    case "last": {
+      if (!val) break;
+      const fmt = (text) => t.textCond[field].replace("{op}", () => t.textOps[op] || op).replace("{text}", () => text);
+      const short = clipText(val, MAX_WHERE_TEXT);
+      return short !== val ? [fmt(short), fmt(val)] : [fmt(val), ""];
+    }
+  }
+  const raw = [field, op, val].filter(Boolean).join(" ");
+  const short = clipText(raw, MAX_WHERE_TEXT);
+  return short !== raw ? [short, raw] : [raw, ""];
+}
+
 // row is a rule as a row of the stage: its number, what the turn is, and
 // the model it goes to first; the rest of its intent and the models after
 // it show when the row is opened. data-turn is what the demo says of a
 // turn it takes, data-m the model it names.
 function row(r, n, t) {
   const when = [];
+  const fullWhere = [];
   if (Number.isFinite(r.tokens) && r.tokens > 0) when.push(fill(t.tokens, r.tokens.toLocaleString("en")));
   if (r.images === true) when.push(t.images);
   if (typeof r.effort === "string" && r.effort) when.push(r.effort === "on" ? t.anyEffort : fill(t.effort, r.effort));
-  if (Array.isArray(r.agents) && r.agents.length) when.push(r.agents.filter((a) => typeof a === "string").join(", "));
+  if (Array.isArray(r.agents)) {
+    const agents = r.agents.filter((a) => typeof a === "string" && a);
+    if (agents.length) when.push(agents.join(", "));
+  }
   if (r.compact === true) when.push(t.compactTurn);
   if (r.time && typeof r.time === "object" && typeof r.time.from === "string" && typeof r.time.to === "string")
     when.push(`${r.time.from}–${r.time.to}` + (Array.isArray(r.time.days) && r.time.days.length ? ` ${r.time.days.join(" ")}` : ""));
+  if (Array.isArray(r.folders)) {
+    const folders = r.folders.filter((p) => typeof p === "string" && p);
+    if (folders.length) when.push(fill(t.inFolders, folders.join(" / ")));
+  }
+  if (Array.isArray(r.exceptFolders)) {
+    const folders = r.exceptFolders.filter((p) => typeof p === "string" && p);
+    if (folders.length) when.push(fill(t.notInFolders, folders.join(" / ")));
+  }
+  const where = Array.isArray(r.where) ? r.where : r.where && typeof r.where === "object" ? [r.where] : [];
+  for (const c of where) {
+    const [short, full] = whereText(c, t);
+    if (short) when.push(short);
+    if (full) fullWhere.push(full);
+  }
   const intent = typeof r.intent === "string" ? r.intent.trim() : "";
   const [lead, rest] = intent ? gist(intent) : ["", ""];
   const said = [lead.replace(/[.。]$/, ""), ...when].filter(Boolean).join(" · ");
   const to = [r.use, ...(Array.isArray(r.more) ? r.more : [])].filter((m) => typeof m === "string" && m);
   const then = to.slice(1).map((m) => split(m).name);
-  const more = [rest, then.length ? fill(t.then, then.join(", ")) : ""].filter(Boolean).join(" ");
+  const more = [rest, ...fullWhere, then.length ? fill(t.then, then.join(", ")) : ""].filter(Boolean).join(" ");
   const kind = !said ? "always" : intent ? "intent" : "when";
   return {
     always: !said,

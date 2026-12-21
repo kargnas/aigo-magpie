@@ -1,65 +1,44 @@
 # AGENTS-fork.md — AIGO Fork of Magpie
 
-This repository (`kargnas/aigo-magpie`, private) is the AIGO fork of [`yetone/magpie`](https://github.com/yetone/magpie).
+- **Fork repo (`origin`)**: `kargnas/aigo-magpie` (private)
+- **Upstream repo (`upstream`)**: `https://github.com/yetone/magpie.git`
+- **Operating branch**: `aigo` (default branch)
+- **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
+- **Last synced upstream ref**: `v0.1.7041` (`757c20deefb6a63d4462174c5f91a192145c65c5`)
+- **Latest fork release tag**: `v0.1.7041-aigo.1`
+- **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
+- **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
-- **Upstream remote**: `upstream` → `https://github.com/yetone/magpie.git`
-- **Last synced upstream tag**: `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`)
-- **Fork release tag**: `v0.1.5757-aigo.1`
-- **Sync discipline**: Preserve full upstream history via `git merge <upstream-tag>` (never rebase/squash). Keep every fork change minimal and isolated in dedicated files whenever possible.
-
-## Current Patches
+## Active Patches
 
 ### P1 — Closed Account Scope List (`*/-`)
-
-**Purpose**: AIGO issues one Magpie gateway key per member scope (`POST /v1/magpie/keys`) and requires deny-by-default semantics so providers added later are never opened automatically. Upstream's `AllowsAccount` opens any unnamed provider by default.
-
-**Files**:
-- `internal/access/accounts.go` — `ClosedList = "*/-"` constant; `CleanAccounts` keeps `*/-` once without resolving `*`; `AllowsAccount` treats `*/-` as naming every provider so only listed accounts pass.
-- `internal/access/models.go` — `HeldModels` skips `*/-` so a closed key with no models never gets `*/*`.
-- `internal/access/issue.go` — `foldAccounts` intersects strictly when either issuer or child holds `*/-`.
-- `internal/access/aigo_closed_list_test.go` — Unit tests for `CleanAccounts`, `HeldModels`, and `foldAccounts` with `*/-`.
-- `internal/gateway/aigo_scope_test.go` — End-to-end gateway test (`TestAIGOClosedScope`) against `httptest` providers verifying closed keys block late-added providers.
-
-**Upstream status**: No upstream PR open. If upstream adopts `*/-` or equivalent closed-list semantics, drop P1 during the merge that pulls it in.
+- **Purpose & retention**: AIGO issues one Magpie gateway key per member scope (`POST /v1/magpie/keys`) and requires deny-by-default semantics so providers added later are never opened automatically, and explicit model lists (e.g., routing groups) are never widened by listed accounts. Drop only if upstream adopts equivalent closed-list semantics.
+- **Entrypoints & implementation**:
+  - `internal/access/accounts.go` (`ClosedList = "*/-"`, `CleanAccounts`, `AllowsAccount`)
+  - `internal/access/models.go` (`HeldModels`: skips `ClosedList`, and returns explicit `models` unchanged when `ClosedList` is present)
+  - `internal/access/issue.go` (`foldAccounts`: strict intersection when either issuer or child holds `ClosedList`)
+  - Tests: `internal/access/aigo_closed_list_test.go`, `internal/gateway/aigo_scope_test.go`
+- **Upstream search (2026-12-22)**: `gh search issues '*/-' --repo yetone/magpie` (0), `gh search prs '*/-' --repo yetone/magpie` (0), `gh search issues 'closed account list deny unnamed provider' --repo yetone/magpie` (0), `gh search prs 'closed account list deny unnamed provider' --repo yetone/magpie` (0).
+- **Verify**:
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 ./internal/access/...` → `ok github.com/yetone/magpie/internal/access`
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOClosedScope|TestGatewayKeyAccounts.*|TestGatewayKeyKeptOut.*|TestGatewayKeyAccountGroups.*|TestGroupAccounts.*|TestGroupMemberAccount.*|TestGroupBoundToKeys.*|TestGroupKeys.*|TestIssuedKey.*|TestKeysEndpointWhoMayIssue|TestAgentAccounts.*|TestRemoteHold.*|TestHeldKeyToldNoAccounts|TestAccountsList.*)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
 
 ### P2 — AIGO Egress Proxy Picker in Magpie GUI
+- **Purpose & retention**: When Magpie's GUI runs behind AIGO's GUI listener, admins can pick AIGO-discovered host egress proxies (`GET /__aigo/egress-proxies`, `POST /__aigo/egress-proxies/scan`) beside every custom proxy input and one-click import healthy proxies into Settings › Network › Saved proxies. Silent no-op when Magpie runs standalone (404) or `egressProxies` is unset. Keep as minimal 1-line lazy imports.
+- **Entrypoints & implementation**:
+  - `internal/gui/assets/aigoproxies.js` (`window.aigoProxyAttach`, `window.aigoProxyImportBtn`)
+  - `internal/gui/assets/app.js` (`proxyRowParts` covers both `proxyPicker` and `proxyLine` via `{ after: saved }`, plus `proxyRow`)
+  - `internal/gui/assets/signsheets.js` (`signInProxyForm`)
+  - `internal/gui/assets/proxies.js` (`renderSavedProxies`, `proxyFormRow`)
+  - `internal/gui/assets/app.css` (`.aigo-proxy-pick`, `.aigo-proxy-pick.off`, `.aigo-proxy-pick.gone`)
+  - Test: `internal/gui/aigo_proxies_embed_test.go`
+- **Upstream search (2026-12-22)**: `gh search issues 'egress proxy picker' --repo yetone/magpie` (0), `gh search prs 'egress proxy picker' --repo yetone/magpie` (0).
+- **Verify**:
+  - `for f in aigoproxies.js app.js signsheets.js proxies.js; do node --check "internal/gui/assets/$f"; done` → exit 0
+  - `go test -count=1 -run TestAIGOProxiesAssetEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+  - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
-**Purpose**: When Magpie's GUI runs behind AIGO (`aigo serve` GUI listener), admins can pick AIGO-discovered host egress proxies (`172.28.0.1:1081..1090` etc.) directly from a native dropdown beside every custom proxy input and one-click import discovered healthy proxies into Settings › Network › Saved Proxies.
+## Sync History
 
-**Files**:
-- `internal/gui/assets/aigoproxies.js` (new, self-contained) — Fetches `GET /__aigo/egress-proxies` (and `POST /__aigo/egress-proxies/scan` on rescan) from same-origin AIGO GUI proxy. Silent no-op on 404 or `{ configured: false }`, so standalone Magpie behavior is unchanged. Exposes `window.aigoProxyAttach(container, addr, opts)` (mirrors `addr` `off`/`gone`/`hidden` state, opens native `openProtoMenu`) and `window.aigoProxyImportBtn(valContainer, existingProxies, done)`.
-- `internal/gui/assets/app.js` — 1-line lazy `import("./aigoproxies.js")` hooks in `proxyPicker`, `proxyLine`, and `proxyRow`.
-- `internal/gui/assets/signsheets.js` — 1-line lazy hook in `signInProxyForm`.
-- `internal/gui/assets/proxies.js` — 1-line lazy hooks in `renderSavedProxies` (import button) and `proxyFormRow` (dropdown beside URL input when `kind === "proxy"`).
-- `internal/gui/assets/app.css` — 2 lines for `.aigo-proxy-pick` layout and `.off`/`.gone` visibility.
-- `internal/gui/aigo_proxies_embed_test.go` (new) — Verifies `assets/aigoproxies.js` is embedded in `assets` FS.
-
-**Upstream status**: AIGO-specific integration (`/__aigo/egress-proxies`). Keep minimal 1-line hook sites to minimize merge conflicts on upstream GUI updates.
-
-## Verification
-
-Run after every patch edit or upstream merge:
-
-```sh
-# P1 tests (matches magpie/Dockerfile)
-CGO_ENABLED=0 go test -tags nogui -count=1 ./internal/access/...
-CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOClosedScope|TestGatewayKeyAccounts.*|TestGatewayKeyKeptOut.*|TestGatewayKeyAccountGroups.*|TestGroupAccounts.*|TestGroupMemberAccount.*|TestGroupBoundToKeys.*|TestGroupKeys.*|TestIssuedKey.*|TestKeysEndpointWhoMayIssue|TestAgentAccounts.*|TestRemoteHold.*|TestHeldKeyToldNoAccounts|TestAccountsList.*)$' ./internal/gateway/
-
-# P2 JS syntax & Go embed check
-node --check internal/gui/assets/aigoproxies.js
-node --check internal/gui/assets/app.js
-node --check internal/gui/assets/signsheets.js
-node --check internal/gui/assets/proxies.js
-go test -count=1 -run TestAIGOProxiesAssetEmbedded ./internal/gui
-
-# Linux nogui binary build (matches container target)
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .
-```
-
-## Syncing Upstream Releases
-
-1. `git fetch upstream --tags`
-2. `git merge <new-upstream-tag>` — resolve conflicts in the listed P1/P2 files only.
-3. Re-run all verification commands above (plus sharded `./internal/gateway/` tests when upstream changes gateway access/routing).
-4. Update `Last synced upstream tag` and `Fork release tag` in this file, commit, tag `<new-upstream-tag>-aigo.1`, and push `main` and the tag to `origin`.
-5. Update `magpie/UPSTREAM` and `MAGPIE_RUNTIME` digest in `kargnas/aigo`.
+- **2026-12-22**: Initial fork on `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`), tag `v0.1.5757-aigo.1` (`ae2b6894963b369c8aa13289cb0268f094c0f347`).
+- **2026-12-22**: Created dedicated operating branch `aigo` and merged `v0.1.7041` (`757c20deefb6a63d4462174c5f91a192145c65c5`), tag `v0.1.7041-aigo.1`. Resolved 3 conflicts (`internal/access/models.go` preserving non-widening for `ClosedList`, `internal/gui/assets/app.js` adapting to upstream `proxyRowParts` + `.proxy-at` via `{ after: saved }`, `internal/gui/assets/app.css`). All P1/P2 tests and Linux arm64 `nogui` build passed.
