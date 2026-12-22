@@ -137,7 +137,7 @@ window.renderSavedProxies = function (s) {
     if (proxyForm && proxyForm.id === p.id) { box.append(proxyFormRow(done)); continue; }
     const r = el("div", "row pref saved-proxy");
     const who = el("div", "who");
-    const sub = el("div", "sub");
+    const sub = el("div", "sub say");
     who.append(el("div", "name", p.name), sub);
     const chk = proxyChecks[p.id];
     const out = chk?.out || p.check;

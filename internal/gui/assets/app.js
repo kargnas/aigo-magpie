@@ -7961,7 +7961,7 @@ function savedProxyName(ref) {
 }
 // a Saved mode beside the others, once a proxy is saved (or one is chosen)
 function withSavedMode(modes, saved) {
-  return savedProxyList().length || saved ? [...modes, ["saved", t("Saved")]] : modes;
+  return savedProxyList().length || saved ? [...modes, ["saved", I18N[locale]?.["proxy: Saved"] ?? t("Saved")]] : modes;
 }
 function firstSavedRef() {
   const p = savedProxyList()[0];
