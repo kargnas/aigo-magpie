@@ -4732,6 +4732,8 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .editor .acct-proxy .proxy-out[hidden] { display: none; }
 .editor .acct-proxy .proxy-out.err { color: var(--red); }
 .saved-proxy .sub { overflow-wrap: anywhere; }
+/* a proxy check that got through: a green dot, where the word was */
+.proxy-ok::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--green); vertical-align: 1px; }
 .proxy-form { flex-wrap: wrap; }
 .proxy-form .proxy-controls { justify-content: flex-end; flex: 1 1 100%; }
 .proxy-form .proxy-credential { flex: 1 1 10rem; min-width: 0; }

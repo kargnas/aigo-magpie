@@ -5,9 +5,15 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`)
-- **Latest fork release tag**: `v0.1.7042-aigo.2`
+- **Latest fork release tag**: `v0.1.7042-aigo.3`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
+
+## Fork UI Rules
+
+These rules apply to every screen this fork adds or changes.
+
+- **A state that is fine is a green dot, never a word.** When a check passed (reachable, healthy, connected, online), draw a 7px `var(--green)` circle before its details and keep the word only in the element's `title`. Reuse `.proxy-ok` in `internal/gui/assets/app.css`. A failure keeps its words in `var(--red)`, because the reader needs the reason.
 
 ## Active Patches
 
@@ -28,7 +34,7 @@
 - **Entrypoints & implementation**:
   - `internal/gui/assets/aigoproxies.js` (`window.aigoProxyAttach`, `window.aigoProxyImportBtn`)
   - `internal/gui/assets/app.js` (`proxyRowParts` covers both `proxyPicker` and `proxyLine` via `{ after: saved }`, plus `proxyRow`, and `withSavedMode` uses disambiguated `"proxy: Saved"` label)
-  - `internal/gui/assets/i18n.js` (`"proxy: Saved"` key so Korean renders `"저장되어 있는 것"` on proxy mode buttons without altering the `"Saved": "저장했어요"` save toast)
+  - `internal/gui/assets/i18n.js` (`"proxy: Saved"` key so Korean renders `"프리셋"` on proxy mode buttons without altering the `"Saved": "저장했어요"` save toast)
   - `internal/gui/assets/signsheets.js` (`signInProxyForm`)
   - `internal/gui/assets/proxies.js` (`renderSavedProxies` import button + `.sub.say` so saved-proxy test results stay visible on desktop hover layouts, `proxyFormRow`)
   - `internal/gui/assets/app.css` (`.aigo-proxy-pick`, `.aigo-proxy-pick.off`, `.aigo-proxy-pick.gone`)
@@ -38,6 +44,19 @@
   - `for f in aigoproxies.js app.js signsheets.js proxies.js; do node --check "internal/gui/assets/$f"; done` → exit 0
   - `go test -count=1 -run TestAIGOProxiesAssetEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
+
+### P3 — Proxy Check Line: Exit Address and Green Dot
+- **Purpose & retention**: AIGO pins each account to one of several egress proxies, so an admin must see which public address a proxy leaves from. A passed check reads `<latency> · <exit IP> · <region>` after a green dot instead of the word "Reachable" (Fork UI Rules); a failed check reads as upstream wrote it. Drop the exit-address part once upstream puts `ip` in the line. Keep the dot while the rule stands.
+- **Entrypoints & implementation**:
+  - `internal/gui/assets/proxies.js` (`proxyCheckLine(out, said)` and `proxyCheckNode`, drawn by `renderSavedProxies` for saved-proxy rows and by `say` in `proxyPickTest` for the provider editor's hint and an account's or key's proxy line)
+  - `internal/gui/assets/signsheets.js` (`signTestLine` draws `window.proxyCheckNode`)
+  - `internal/gui/assets/app.css` (`.proxy-ok::before`)
+  - Tests: `internal/gui/tests/aigo-proxy-check.test.cjs`, `internal/gui/aigo_proxies_embed_test.go`
+- **Upstream tests left as upstream wrote them**: `saved-proxies`, `account-proxy-test`, `provider-proxy-custom-test`, `provider-proxy-pick-test`, `saved-ssh-proxy` and `signin-proxy-first` under `internal/gui/tests/` still expect `Reachable, {ms} ms`. Since P2 they also fail earlier in this fork, because their mock servers answer `/__aigo/egress-proxies` with `ENOENT`. Editing them would conflict on every sync, so the fork test above stands in for them.
+- **Upstream search (2026-12-22)**: `gh search issues 'proxy test exit IP' --repo yetone/magpie` (0), `gh search prs 'proxy test exit IP' --repo yetone/magpie` (0), `gh search issues 'saved proxy reachable green dot' --repo yetone/magpie` (0), `gh search prs 'saved proxy reachable green dot' --repo yetone/magpie` (0), `gh search issues 'proxy saved preset' --repo yetone/magpie` (0), `gh search prs 'proxy saved preset' --repo yetone/magpie` (0).
+- **Verify**:
+  - `NODE_PATH=<node_modules that holds playwright> node internal/gui/tests/aigo-proxy-check.test.cjs` → `# pass 2`, `# fail 0`
+  - `go test -count=1 -run TestAIGOProxiesAssetEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
 
 ## Sync History
 

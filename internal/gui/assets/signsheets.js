@@ -324,10 +324,9 @@ function signTestBtn(sub) {
 function signTestLine(sub) {
   const out = signTestOf(sub)?.out;
   if (!out) return null;
-  let s = window.proxyCheckLine(out);
-  if (out.direct && signTest.v !== "direct") s += " · " + t("Direct");
-  if (!out.ok && !out.direct) s += ". " + t("The sign-in won't go direct in its place. Pick Direct to sign in without a proxy.");
-  const line = el("span", "s proxy-check" + (out.ok ? "" : " why"), s);
+  const line = el("span", "s proxy-check" + (out.ok ? "" : " why"), window.proxyCheckNode(out));
+  if (out.direct && signTest.v !== "direct") line.append(" · " + t("Direct"));
+  if (!out.ok && !out.direct) line.append(". " + t("The sign-in won't go direct in its place. Pick Direct to sign in without a proxy."));
   line.setAttribute("role", "status");
   return line;
 }

@@ -28,12 +28,20 @@ const proxyFailed = (out) => (out.why ? proxyWhy(out) : out.error || "");
 function proxyRegion(loc) {
   try { return new Intl.DisplayNames([intlLang()], { type: "region" }).of(loc) || loc; } catch { return loc || ""; }
 }
-// a check as one line: the latency and where it left from, or why it failed
-function proxyCheckLine(out) {
+// a check as one line: the latency, the address it left from and where
+// that is, or why it failed. said has "Reachable" as a word, for a title
+function proxyCheckLine(out, said) {
   if (!out.ok) return t("Unreachable: {error}", { error: proxyFailed(out) });
-  return [t("Reachable, {ms} ms", { ms: out.ms }), out.loc && proxyRegion(out.loc)].filter(Boolean).join(" · ");
+  return [said ? t("Reachable, {ms} ms", { ms: out.ms }) : t("{n} ms", { n: out.ms }), out.ip, out.loc && proxyRegion(out.loc)].filter(Boolean).join(" · ");
 }
-window.proxyCheckLine = proxyCheckLine; // a sign-in's Test (signsheets.js)
+// a check as it is shown: one that got through has a green dot for the
+// word (.proxy-ok, AGENTS-fork.md P3), which its title still says
+function proxyCheckNode(out) {
+  const s = el("span", out.ok ? "proxy-ok" : "", proxyCheckLine(out));
+  s.title = proxyCheckLine(out, true);
+  return s;
+}
+window.proxyCheckNode = proxyCheckNode; // a sign-in's Test (signsheets.js)
 // testSavedProxy asks the server to test one saved proxy, only when a
 // Test (or a Save) is clicked; then draws with what it found
 function testSavedProxy(id, draw = renderSettings) {
@@ -85,7 +93,9 @@ window.proxyPickTest = function (box, saved, hint, key) {
     button();
     if (!chk?.out || !still()) return;
     if (per) hint.hidden = false;
-    hint.textContent = hint.title = proxyCheckLine(chk.out);
+    const found = proxyCheckNode(chk.out);
+    hint.replaceChildren(found);
+    hint.title = found.title;
     hint.classList.toggle("err", !chk.out.ok);
   };
   const back = () => {
@@ -150,11 +160,9 @@ window.renderSavedProxies = function (s) {
     // the one it goes through, when that isn't plain from the list
     if (group && p.using && (p.mode === "latency" || p.using !== p.members[0])) line.push(t("Now through {name}", { name: savedProxyName("@" + p.using) }));
     if (chk?.busy) line.push(t("Testing…"));
-    else if (out) line.push(proxyCheckLine(out));
+    else if (out) line.push(proxyCheckNode(out));
     if (p.uses?.length) line.push(t("Used by {n}", { n: p.uses.length }));
-    sub.textContent = line.join(" · ");
-    // the exit's own address, for whoever checks it against the proxy's
-    sub.title = [sub.textContent, !chk?.busy && out?.ok && out.ip].filter(Boolean).join(" · ");
+    sub.append(...line.flatMap((x, i) => (i ? [" · ", x] : [x])));
     sub.classList.toggle("err", !!out && !out.ok && !chk?.busy);
     const val = el("div", "val");
     const test = el("button", "text", chk?.busy ? t("Testing…") : t("Test"));

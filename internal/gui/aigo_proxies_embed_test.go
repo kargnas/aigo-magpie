@@ -24,6 +24,9 @@ func TestAIGOProxiesAssetEmbedded(t *testing.T) {
 	if !strings.Contains(string(proxiesRaw), `el("div", "sub say")`) {
 		t.Errorf("assets/proxies.js saved-proxy row must use 'sub say' so proxy test results stay visible under @media (hover: hover)")
 	}
+	if !strings.Contains(string(proxiesRaw), `el("span", out.ok ? "proxy-ok" : "", proxyCheckLine(out))`) {
+		t.Errorf("assets/proxies.js must draw a passed proxy check as a .proxy-ok green dot, not the word")
+	}
 	appRaw, err := fs.ReadFile(assets, "assets/app.js")
 	if err != nil {
 		t.Fatalf("read assets/app.js: %v", err)
@@ -35,7 +38,7 @@ func TestAIGOProxiesAssetEmbedded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read assets/i18n.js: %v", err)
 	}
-	if !strings.Contains(string(i18nRaw), `"proxy: Saved": "저장되어 있는 것"`) {
+	if !strings.Contains(string(i18nRaw), `"proxy: Saved": "프리셋"`) {
 		t.Errorf("assets/i18n.js missing Korean 'proxy: Saved' translation")
 	}
 }

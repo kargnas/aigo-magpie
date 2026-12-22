@@ -33000,7 +33000,7 @@ const I18N = {
     "Path": "경로",
     "the address every agent is pointed at": "모든 에이전트가 가리키는 주소",
     "Saved": "저장했어요",
-    "proxy: Saved": "저장되어 있는 것",
+    "proxy: Saved": "프리셋",
     "Hide accounts": "계정 숨기기",
     "Credits used per day": "일별 크레딧 사용량",
     "Spent per day": "일별 비용",
