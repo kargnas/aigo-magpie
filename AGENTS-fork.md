@@ -4,8 +4,8 @@
 - **Upstream repo (`upstream`)**: `https://github.com/yetone/magpie.git`
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
-- **Last synced upstream ref**: `v0.1.7041` (`757c20deefb6a63d4462174c5f91a192145c65c5`)
-- **Latest fork release tag**: `v0.1.7041-aigo.1`
+- **Last synced upstream ref**: `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`)
+- **Latest fork release tag**: `v0.1.7042-aigo.1`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -42,3 +42,4 @@
 
 - **2026-12-22**: Initial fork on `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`), tag `v0.1.5757-aigo.1` (`ae2b6894963b369c8aa13289cb0268f094c0f347`).
 - **2026-12-22**: Created dedicated operating branch `aigo` and merged `v0.1.7041` (`757c20deefb6a63d4462174c5f91a192145c65c5`), tag `v0.1.7041-aigo.1`. Resolved 3 conflicts (`internal/access/models.go` preserving non-widening for `ClosedList`, `internal/gui/assets/app.js` adapting to upstream `proxyRowParts` + `.proxy-at` via `{ after: saved }`, `internal/gui/assets/app.css`). All P1/P2 tests and Linux arm64 `nogui` build passed.
+- **2026-12-22**: Merged upstream `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`), tag `v0.1.7042-aigo.1`. Clean merge, no conflicts. P1/P2 patches retained. All P1/P2 tests and Linux arm64 `nogui` build passed.
