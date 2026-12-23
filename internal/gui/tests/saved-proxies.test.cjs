@@ -25,6 +25,7 @@ function server(lang, posts) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = ${JSON.stringify({ lang, theme: "light", web: true })};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" }, fx: cur.fx });
@@ -84,9 +85,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Test shows the answer
         await rows.nth(1).getByRole("button", { name: l.test, exact: true }).click();
-        await rows.nth(1).getByText(l.ok).waitFor();
-        // the exit's address is there for whoever checks it, not in the line
-        assert.match(await rows.nth(1).locator(".sub").getAttribute("title"), /203\.0\.113\.9$/);
+        const checked = rows.nth(1).locator(".proxy-ok");
+        await checked.waitFor();
+        assert.match(await checked.textContent(), /203[.]0[.]113[.]9/);
+        assert.equal((await checked.getAttribute("title")).replace(" · 203.0.113.9", ""), l.ok);
         assert.equal(posts.filter((p) => p.test).length, 1, "a test only when Test is clicked");
 
         // adding: a blank password isn't sent as one

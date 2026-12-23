@@ -8,7 +8,6 @@
 // of the proxies it goes through, in order, and "" (in that order) or
 // "latency" (the fastest first)
 let proxyForm = null;
-const proxyChecks = {}; // id -> { busy, out }
 const isSSH = (url) => /^ssh:\/\//i.test(url || "");
 const bareSSH = (url) => (url || "").replace(/^ssh:\/\//i, "");
 // the saved proxies a failover group can hold: any but a group
@@ -31,31 +30,59 @@ function proxyRegion(loc) {
 // a check as one line: the latency, the address it left from and where
 // that is, or why it failed. said has "Reachable" as a word, for a title
 function proxyCheckLine(out, said) {
+  if (out.testError) return t("The test couldn't run: {error}", { error: out.testError });
   if (!out.ok) return t("Unreachable: {error}", { error: proxyFailed(out) });
-  return [said ? t("Reachable, {ms} ms", { ms: out.ms }) : t("{n} ms", { n: out.ms }), out.ip, out.loc && proxyRegion(out.loc)].filter(Boolean).join(" · ");
+  return [said ? t("Reachable, {ms} ms", { ms: out.ms ?? 0 }) : t("{n} ms", { n: out.ms ?? 0 }), out.ip, out.loc && proxyRegion(out.loc)].filter(Boolean).join(" · ");
 }
 // a check as it is shown: one that got through has a green dot for the
 // word (.proxy-ok, AGENTS-fork.md P3), which its title still says
-function proxyCheckNode(out) {
+export function proxyCheckNode(out) {
   const s = el("span", out.ok ? "proxy-ok" : "", proxyCheckLine(out));
   s.title = proxyCheckLine(out, true);
   return s;
 }
-window.proxyCheckNode = proxyCheckNode; // a sign-in's Test (signsheets.js)
-// testSavedProxy asks the server to test one saved proxy, only when a
-// Test (or a Save) is clicked; then draws with what it found
-function testSavedProxy(id, draw = renderSettings) {
-  proxyChecks[id] = { busy: true };
-  draw();
-  return api("proxies/test", { id })
-    .then((o) => {
-      proxyChecks[id] = { out: o };
-      const saved = prefs?.proxies?.find((p) => p.id === id);
-      if (saved) saved.check = o;
-    })
-    .catch((e) => { proxyChecks[id] = { out: { ok: false, error: t(e.message) } }; })
-    .finally(draw);
+export const displayMs = 30000;
+export function bindProxyTest(test, request, paint) {
+  let run, timer;
+  const clear = () => {
+    clearTimeout(timer);
+    run?.abort();
+    run = null;
+    test.disabled = false;
+    test.textContent = t("Test");
+    paint(null);
+  };
+  test.onclick = async (event) => {
+    event.stopPropagation();
+    clear();
+    const controller = run = new AbortController();
+    const task = request(controller.signal);
+    if (!task) return clear();
+    const { signal } = controller;
+    document.addEventListener("visibilitychange", clear, { signal });
+    window.addEventListener("pagehide", clear, { signal });
+    const view = test.closest(".view");
+    if (view) {
+      const observer = new MutationObserver(() => { if (view.hidden) clear(); });
+      observer.observe(view, { attributeFilter: ["hidden"] });
+      signal.addEventListener("abort", () => observer.disconnect());
+    }
+    test.disabled = true;
+    test.replaceChildren(el("span", "icon spin", svg(CLI_SPIN, 14)), t("Testing…"));
+    let out;
+    try {
+      out = await task;
+      if (!(out?.direct && typeof out.direct === "object") && out?.ok !== false && (out?.ok !== true || !out.ip)) out = { testError: t("no answer") };
+    } catch (e) { out = { testError: t(e.message) }; }
+    if (signal.aborted || !test.isConnected) return controller.abort();
+    test.disabled = false;
+    test.textContent = t("Test");
+    paint(out);
+    timer = setTimeout(clear, displayMs);
+  };
+  return clear;
 }
+
 // proxyPickTest: the provider editor's Test beside its proxy, or beside an
 // account's or key's own proxy line (key given, #10939): the saved one
 // picked, or Custom's address as typed, with the login typed beside it
@@ -80,54 +107,26 @@ window.proxyPickTest = function (box, saved, hint, key) {
   const test = el("button", "text proxy-test", t("Test"));
   test.type = "button";
   const d = draft;
-  let ref = "", typed = null; // typed: Custom's check, { busy, url, out }
   const mode = () => (per ? d?.accountProxies?.[key]?.mode || "" : d?.proxyMode || "");
   const getURL = () => (per ? d?.accountProxies?.[key]?.url || "" : d?.proxyURL || "");
   const getRef = () => (per ? d?.accountProxies?.[key]?.ref || "" : d?.proxyRef || "");
-  // the check of what is chosen now, for the button's state
-  const now = () => (mode() === "custom" ? typed : mode() === "saved" ? proxyChecks[(getRef() || "").slice(1)] : null);
-  const button = () => {
-    const chk = now();
-    test.disabled = !!chk?.busy;
-    test.textContent = chk?.busy ? t("Testing…") : t("Test");
-  };
-  // what a check found, if what it checked is still the one chosen
-  const say = (chk, still) => {
-    if (d !== draft || !hint.isConnected) return;
-    button();
-    if (!chk?.out || !still()) return;
-    if (per) hint.hidden = false;
-    const found = proxyCheckNode(chk.out);
-    hint.replaceChildren(found);
-    hint.title = found.title;
-    hint.classList.toggle("err", !chk.out.ok);
-  };
-  const back = () => {
-    if (!hint.isConnected) { obs.disconnect(); return; }
-    if (per) {
-      hint.hidden = true;
-      hint.textContent = hint.title = "";
-    } else {
-      hint.textContent = t(PROXY_HINT[mode()]);
-      hint.title = "";
-    }
-    hint.classList.remove("err");
-    button();
-  };
-  test.onclick = () => {
+  const back = bindProxyTest(test, (signal) => {
     if (mode() === "custom") {
-      const url = getURL(), f = proxyFields(url);
+      const f = proxyFields(getURL());
       if (!f.address) return void addr?.focus(NO_SCROLL);
-      const chk = (typed = { busy: true, url });
-      button();
-      api("proxies/test", { custom: true, url: f.address, user: f.username, pass: f.password })
-        .then((o) => { chk.out = o; }, (e) => { chk.out = { ok: false, error: t(e.message) }; })
-        .finally(() => { chk.busy = false; say(chk, () => mode() === "custom" && typed === chk && getURL() === url); });
-      return;
+      return api("proxies/test", { custom: true, url: f.address, user: f.username, pass: f.password }, null, signal);
     }
-    ref = getRef();
-    if (ref) testSavedProxy(ref.slice(1), () => say(proxyChecks[ref.slice(1)], () => mode() === "saved" && getRef() === ref));
-  };
+    const ref = getRef();
+    if (mode() === "saved" && ref) return api("proxies/test", { id: ref.slice(1) }, null, signal);
+  }, (out) => {
+    if (!hint.isConnected) { obs.disconnect(); return; }
+    if (d !== draft) return;
+    const found = out && proxyCheckNode(out);
+    if (per) hint.hidden = !found;
+    hint.replaceChildren(found || (per ? "" : t(PROXY_HINT[mode()])));
+    hint.title = found?.title || "";
+    hint.classList.toggle("err", !!out && !out.ok);
+  });
   // another proxy chosen (the button's name), another mode (its hidden,
   // the address's off) or the address or login typed over puts the hint back
   const obs = new MutationObserver(back);
@@ -137,15 +136,32 @@ window.proxyPickTest = function (box, saved, hint, key) {
   if (login) login.addEventListener("input", (e) => { if (e.target.closest(".proxy-credential")) back(); });
   saved.after(test);
 };
+const networkShown = () => !document.hidden && !$("#view-settings").hidden && !$("#setPage-network").hidden;
+let showing = false, stopRows, clearGlobal, savedID;
+function networkVisibility() {
+  if (showing === networkShown()) return;
+  showing = networkShown();
+  clearGlobal?.();
+  stopRows?.abort();
+  if (showing && prefs && !proxyForm) renderSavedProxies(prefs);
+}
+const networkObserver = new MutationObserver(networkVisibility);
+for (const id of ["#view-settings", "#setPage-network"]) networkObserver.observe($(id), { attributeFilter: ["hidden"] });
+document.addEventListener("visibilitychange", networkVisibility);
+
 window.renderSavedProxies = function (s) {
+  stopRows?.abort();
+  stopRows = new AbortController();
+  const { signal } = stopRows;
+  showing = networkShown();
+  const rows = new Map();
   const box = $("#proxiesList");
   box.replaceChildren();
   const done = (ns, id) => {
     prefs = ns;
     proxyForm = null;
-    // a save is tested at once, so a proxy that can't be used says why now
-    if (id) testSavedProxy(id);
-    else renderSettings();
+    savedID = id;
+    renderSettings();
   };
   for (const p of s.proxies || []) {
     if (proxyForm && proxyForm.id === p.id) { box.append(proxyFormRow(done)); continue; }
@@ -153,8 +169,6 @@ window.renderSavedProxies = function (s) {
     const who = el("div", "who");
     const sub = el("div", "sub say");
     who.append(el("div", "name", p.name), sub);
-    const chk = proxyChecks[p.id];
-    const out = chk?.out || p.check;
     const group = !!p.members?.length;
     const ssh = !group && isSSH(p.url);
     const addr = ssh ? bareSSH(p.url) : p.url;
@@ -163,15 +177,18 @@ window.renderSavedProxies = function (s) {
       : [ssh ? "SSH " + (p.user ? p.user + "@" : "") + addr : p.user ? p.user + "@" + p.url : p.url];
     // the one it goes through, when that isn't plain from the list
     if (group && p.using && (p.mode === "latency" || p.using !== p.members[0])) line.push(t("Now through {name}", { name: savedProxyName("@" + p.using) }));
-    if (chk?.busy) line.push(t("Testing…"));
-    else if (out) line.push(proxyCheckNode(out));
     if (p.uses?.length) line.push(t("Used by {n}", { n: p.uses.length }));
-    sub.append(...line.flatMap((x, i) => (i ? [" · ", x] : [x])));
-    sub.classList.toggle("err", !!out && !out.ok && !chk?.busy);
+    sub.append(line.join(" · "));
+    const result = el("span");
+    sub.append(result);
     const val = el("div", "val");
-    const test = el("button", "text", chk?.busy ? t("Testing…") : t("Test"));
-    test.disabled = !!chk?.busy;
-    test.onclick = () => testSavedProxy(p.id);
+    const test = el("button", "text", t("Test"));
+    const clear = bindProxyTest(test, (signal) => api("proxies/test", { id: p.id }, null, signal), (out) => {
+      result.replaceChildren(...(out ? [" · ", proxyCheckNode(out)] : []));
+      sub.classList.toggle("err", !!out && !out.ok);
+    });
+    signal.addEventListener("abort", clear);
+    rows.set(p.id, { test, result });
     const edit = el("button", "text", t("Edit"));
     edit.onclick = () => {
       proxyForm = group ? { id: p.id, kind: "group", name: p.name, members: [...p.members], mode: p.mode || "" }
@@ -198,12 +215,20 @@ window.renderSavedProxies = function (s) {
     r.classList.add("proxy-add");
     r.append(who, el("div", "val"));
     r.lastChild.append(add);
-    import("./aigoproxies.js").then(() => {
-      window.aigoProxyImportBtn(r.lastChild, s.proxies || [], done);
-      window.aigoProxySyncSaved(s.proxies || [], proxyChecks, (id) => testSavedProxy(id, () => { if (!proxyForm) renderSettings(); }));
-    }, () => {});
+    if (showing) import("./aigoproxies.js").then(() => {
+      if (signal.aborted) return;
+      window.aigoProxyImportBtn(r.lastChild, s.proxies || [], done, signal, (id) => {
+        if (!rows.has(id) || signal.aborted) return;
+        const { test, result } = rows.get(id);
+        if (!test.disabled && !result.childElementCount) test.click();
+        const interval = setInterval(() => { if (networkShown() && !test.disabled) test.click(); }, displayMs);
+        signal.addEventListener("abort", () => clearInterval(interval));
+      });
+    });
     box.append(r);
   }
+  if (showing && savedID) rows.get(savedID)?.test.click();
+  savedID = null;
 };
 // the kinds a proxy can be: a group, of two saved proxies or more, only
 // as a new one, since a saved proxy may be in a group already, and a
@@ -393,25 +418,9 @@ function proxyGroupRow(done) {
 
 // Settings › Network's proxy Test (renderProxy in app.js draws the row
 // and has this draw the Test and the line of what it found).
-let proxyCheck = null; // { key, busy, out, err }
-window.renderProxyCheck = function renderProxyCheck(s, row) {
-  const key = (s.proxySource || "") + "|" + (s.proxyNow || "");
-  if (proxyCheck && proxyCheck.key !== key && !proxyCheck.busy) proxyCheck = null;
-  const test = el("button", "text proxy-test", proxyCheck?.busy ? t("Testing…") : t("Test"));
+window.renderProxyCheck = function renderProxyCheck(row) {
+  const test = el("button", "text proxy-test", t("Test"));
   test.title = t("Ask Cloudflare through the proxy and direct, and compare the addresses the two leave from");
-  test.disabled = !!proxyCheck?.busy;
-  test.onclick = () => {
-    proxyCheck = { key, busy: true };
-    renderProxyCheck(s, row);
-    api("proxy/check", {})
-      .then((out) => { proxyCheck = { key, out }; })
-      .catch((e) => { proxyCheck = { key, err: t(e.message) }; })
-      .finally(() => {
-        // Settings may have been drawn again meanwhile: draw on the row there now
-        const now = row.isConnected ? row : document.querySelector("#proxySegs .proxy-controls");
-        if (now) renderProxyCheck(now === row ? s : prefs, now);
-      });
-  };
   row.querySelector(".proxy-test")?.remove();
   row.prepend(test);
   let line = document.getElementById("proxyCheck");
@@ -421,20 +430,25 @@ window.renderProxyCheck = function renderProxyCheck(s, row) {
     line.setAttribute("role", "status");
     $("#proxySub").after(line);
   }
-  const [text, bad] = proxyCheckText(proxyCheck);
-  line.hidden = !text;
-  line.textContent = line.title = text;
-  line.classList.toggle("err", bad);
+  clearGlobal?.();
+  clearGlobal = bindProxyTest(test, (signal) => api("proxy/check", {}, null, signal), (out) => {
+    if (!test.isConnected) return;
+    const [text, bad] = proxyCheckText(out);
+    line.hidden = !text;
+    line.textContent = line.title = text;
+    line.classList.toggle("err", bad);
+  });
+  clearGlobal();
 };
 
 // proxyCheckText: what the test found, and whether it is a failure.
 function proxyCheckText(c) {
-  if (!c || c.busy) return ["", false];
-  if (c.err) return [t("The test couldn't run: {error}", { error: c.err }), true];
+  if (!c) return ["", false];
+  if (c.testError) return [t("The test couldn't run: {error}", { error: c.testError }), true];
   const where = (leg) => leg.loc ? `${leg.ip} (${leg.loc})` : leg.ip;
-  const d = c.out?.direct || {};
+  const d = c.direct || {};
   const direct = d.ip ? where(d) : t("nowhere, they fail ({error})", { error: d.error || "" });
-  const via = c.out?.through;
+  const via = c.through;
   if (!via) {
     return d.ip
       ? [t("No proxy in force: requests leave from {where}, {ms} ms", { where: where(d), ms: d.ms || 0 }), false]
@@ -448,5 +462,6 @@ function proxyCheckText(c) {
       ? [t("The proxy took the requests, but they leave from {where} as direct ones do: a TUN or system VPN may send every request out one exit, so the address can't tell the two paths apart", { where: where(via) }), false]
       : [t("The request through the proxy didn't connect to it and leaves from {where}, the same address as direct ones: the proxy is passed by", { where: where(via) }), true];
   }
+  if (!via.proxied) return [t("The proxy failed: {error}. Direct requests leave from {direct}", { error: t("Through no proxy"), direct }), true];
   return [t("Works: through the proxy requests leave from {where}, {ms} ms; direct ones from {direct}", { where: where(via), ms: via.ms || 0, direct }), false];
 }

@@ -12,7 +12,7 @@ func TestAIGOProxiesAssetEmbedded(t *testing.T) {
 		t.Fatalf("read assets/aigoproxies.js: %v", err)
 	}
 	body := string(raw)
-	for _, want := range []string{"/__aigo/egress-proxies", "aigoProxyAttach", "aigoProxyImportBtn", "aigoProxySyncSaved"} {
+	for _, want := range []string{"/__aigo/egress-proxies", "aigoProxyAttach", "aigoProxyImportBtn"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("assets/aigoproxies.js missing %q", want)
 		}
@@ -20,9 +20,6 @@ func TestAIGOProxiesAssetEmbedded(t *testing.T) {
 	proxiesRaw, err := fs.ReadFile(assets, "assets/proxies.js")
 	if err != nil {
 		t.Fatalf("read assets/proxies.js: %v", err)
-	}
-	if !strings.Contains(string(proxiesRaw), "aigoProxySyncSaved") {
-		t.Errorf("assets/proxies.js missing aigoProxySyncSaved call")
 	}
 	if !strings.Contains(string(proxiesRaw), `el("div", "sub say")`) {
 		t.Errorf("assets/proxies.js saved-proxy row must use 'sub say' so proxy test results stay visible under @media (hover: hover)")

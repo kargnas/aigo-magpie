@@ -1,12 +1,9 @@
 // AIGO egress proxy picker for Magpie GUI.
 // Lazy-imported from proxy inputs and Settings > Network > Saved proxies;
 // silent no-op when Magpie is not behind AIGO or egressProxies is unset.
-(function () {
-  const CACHE_MS = 15000;
-  let cache = null;
-  let inFlight = null;
-  const synced = {};
+import { displayMs } from "./proxies.js";
 
+(function () {
   function normURL(u) {
     return String(u || "").trim().toLowerCase().replace(/\/+$/, "");
   }
@@ -22,13 +19,13 @@
 
   function proxyTitle(p) {
     const dot = p.healthy ? "\u25cf" : "\u25cb";
-    const where = p.egressIp || (p.healthy ? "ok" : "unreachable");
+    const where = p.healthy ? p.egressIp : t("Unreachable: {error}", { error: p.error || t("no answer") });
     const tag = p.tag ? " (" + p.tag + ")" : "";
     return dot + " :" + p.port + " \u00b7 " + where + tag;
   }
 
   function proxyNote(p) {
-    if (!p.healthy) return cleanNote(p.error || "unreachable");
+    if (!p.healthy) return cleanNote(proxyURI(p));
     const parts = [];
     if (typeof p.latencyMs === "number" && p.latencyMs >= 0) parts.push(p.latencyMs + " ms");
     const uri = proxyURI(p);
@@ -38,39 +35,21 @@
 
   function defaultSavedName(p) {
     if (p.tag) return "aigo-" + p.port + " (" + p.tag + ")";
-    if (p.egressIp) return "aigo-" + p.port + " (" + p.egressIp + ")";
     return "aigo-" + p.port;
   }
 
-  function loadEgress(force) {
-    if (!force && cache && Date.now() - cache.at < CACHE_MS) {
-      return Promise.resolve(cache.data);
+  async function loadEgress(scan, signal) {
+    const res = await fetch("/__aigo/egress-proxies" + (scan ? "/scan" : "?config=1"), {
+      method: scan ? "POST" : "GET", signal, cache: "no-store",
+      credentials: "same-origin", headers: { Accept: "application/json" },
+    });
+    if (!scan && res.status === 404) return { configured: false };
+    if (!res.ok) throw new Error(res.status + " " + res.statusText);
+    const data = await res.json();
+    if (scan && (!data.configured || !Array.isArray(data.proxies) || data.proxies.some(p => typeof p.healthy !== "boolean" || (p.healthy && !p.egressIp)))) {
+      throw new Error(t("The test couldn't run: {error}", { error: t("no answer") }));
     }
-    if (!force && inFlight) return inFlight;
-    const url = force ? "/__aigo/egress-proxies/scan" : "/__aigo/egress-proxies";
-    const req = fetch(url, {
-      method: force ? "POST" : "GET",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-    })
-      .then((res) => (res.ok ? res.json() : { configured: false, proxies: [] }))
-      .then((data) => {
-        const out = data && data.configured
-          ? data
-          : { configured: false, proxies: [] };
-        cache = { at: Date.now(), data: out };
-        return out;
-      })
-      .catch(() => {
-        const out = { configured: false, proxies: [] };
-        cache = { at: Date.now(), data: out };
-        return out;
-      });
-    if (!force) {
-      inFlight = req.finally(() => { inFlight = null; });
-      return inFlight;
-    }
-    return req;
+    return data;
   }
 
   function sortProxies(list) {
@@ -129,17 +108,7 @@
           note: cleanNote(rangeNote),
         });
         openProtoMenu(btn, menuOpts, (addr.value || "").trim(), (v) => {
-          if (v === "__refresh__") {
-            btn.disabled = true;
-            loadEgress(true).then(
-              (fresh) => {
-                btn.disabled = false;
-                if (btn.isConnected) openMenu(fresh);
-              },
-              () => { btn.disabled = false; }
-            );
-            return;
-          }
+          if (v === "__refresh__") return scanMenu();
           if (!v || v === "__noop__") return;
           addr.value = v;
           addr.dispatchEvent(new Event("input", { bubbles: true }));
@@ -154,21 +123,41 @@
         }, "AIGO egress proxies");
       };
 
+      let scan;
+      const scanMenu = async () => {
+        scan?.abort();
+        const controller = scan = new AbortController();
+        const { signal } = controller;
+        document.addEventListener("visibilitychange", () => controller.abort(), { signal });
+        btn.disabled = true;
+        btn.replaceChildren(el("span", "icon spin", svg(CLI_SPIN, 14)), t("Testing…"));
+        try {
+          const data = await loadEgress(true, signal);
+          if (!btn.isConnected || signal.aborted || document.hidden) return;
+          openMenu(data);
+          const timer = setTimeout(() => controller.abort(), displayMs);
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            if (btn.classList.contains("open")) closeProtoMenu();
+          });
+        } catch (err) { if (!signal.aborted && btn.isConnected) statusTErr(err); }
+        finally { btn.disabled = false; btn.textContent = "AIGO ▾"; }
+      };
       btn.onclick = (e) => {
         e.stopPropagation();
-        loadEgress(false).then((d) => {
-          if (btn.isConnected) openMenu(d);
-        });
+        if (btn.classList.contains("open")) return closeProtoMenu();
+        scanMenu();
       };
 
       (opts.after || addr).after(btn);
-    });
+    }).catch(statusTErr);
   };
 
-  window.aigoProxyImportBtn = function (valContainer, existingProxies, done) {
-    if (!valContainer) return;
-    loadEgress(false).then((data) => {
-      if (!data.configured || !valContainer.isConnected) return;
+  window.aigoProxyImportBtn = function (valContainer, existingProxies, done, signal, checkSaved) {
+    loadEgress(false, signal).then(async (config) => {
+      if (!config.configured || signal.aborted) return;
+      const data = await loadEgress(true, signal);
+      if (signal.aborted || !data.configured || !valContainer.isConnected) return;
       if (valContainer.querySelector(".aigo-proxy-import")) return;
       const existingURLs = new Set();
       const existingNames = new Set();
@@ -176,7 +165,14 @@
         existingURLs.add(normURL(ep.url));
         existingNames.add(String(ep.name || "").trim().toLowerCase());
       }
-      const missing = sortProxies(data.proxies).filter((p) => {
+      const endpoints = new Set();
+      for (let port = data.portStart; port <= data.portEnd; port++) {
+        for (const protocol of ["socks5h", "http"]) endpoints.add(normURL(protocol + "://" + data.host + ":" + port));
+      }
+      for (const p of existingProxies) {
+        if (!p.members?.length && endpoints.has(normURL(p.url))) checkSaved(p.id);
+      }
+      const candidates = (list) => sortProxies(list).filter((p) => {
         if (!p.healthy) return false;
         const uri = proxyURI(p);
         if (!uri) return false;
@@ -185,6 +181,7 @@
         if (p.httpUrl && existingURLs.has(normURL(p.httpUrl))) return false;
         return true;
       });
+      const missing = candidates(data.proxies);
       if (!missing.length) return;
 
       const btn = el("button", "text aigo-proxy-import", "Import AIGO (" + missing.length + ")");
@@ -195,7 +192,10 @@
         btn.textContent = "Importing\u2026";
         let lastNS = null;
         try {
-          for (const p of missing) {
+          const fresh = await loadEgress(true, signal);
+          const selected = new Set(missing.map(p => p.port));
+          for (const p of candidates(fresh.proxies)) {
+            if (!selected.has(p.port)) continue;
             const base = defaultSavedName(p);
             let name = base;
             let n = 2;
@@ -213,45 +213,13 @@
           if (lastNS && done) done(lastNS);
           else renderSettings();
         } catch (err) {
+          if (signal.aborted) return;
           statusTErr(err);
           btn.disabled = false;
           renderSettings();
         }
       };
       valContainer.append(btn);
-    });
-  };
-
-  window.aigoProxySyncSaved = function (existingProxies, proxyChecks, testFn) {
-    if (!existingProxies || !existingProxies.length || typeof testFn !== "function") return;
-    loadEgress(false).then((data) => {
-      if (!data.configured || !Array.isArray(data.proxies) || !data.proxies.length) return;
-      const byURL = new Map();
-      for (const ep of data.proxies) {
-        if (ep.socks5Url) byURL.set(normURL(ep.socks5Url), ep);
-        if (ep.httpUrl) byURL.set(normURL(ep.httpUrl), ep);
-      }
-      const snapAt = data.checkedAt ? Math.floor(Date.parse(data.checkedAt) / 1000) : 0;
-      const toRetest = [];
-      for (const p of existingProxies) {
-        if (!p || !p.id || p.members?.length) continue;
-        const ep = byURL.get(normURL(p.url));
-        if (!ep) continue;
-        const chk = proxyChecks && proxyChecks[p.id];
-        if (chk && chk.busy) continue;
-        const out = (chk && chk.out) || p.check;
-        const outAt = Number(out && out.at) || 0;
-        const missing = !out;
-        const ipChanged = !!(ep.egressIp && out && out.ok && out.ip && out.ip !== ep.egressIp);
-        const healthChanged = !!(out && Boolean(out.ok) !== Boolean(ep.healthy));
-        const older = snapAt > 0 && outAt < snapAt;
-        if (!missing && !ipChanged && !healthChanged && !older) continue;
-        const key = snapAt + "|" + (ep.egressIp || "") + "|" + (ep.healthy ? "1" : "0");
-        if (synced[p.id] === key) continue;
-        synced[p.id] = key;
-        toRetest.push(p.id);
-      }
-      for (const id of toRetest) testFn(id);
-    });
+    }).catch(err => { if (!signal.aborted) statusTErr(err); });
   };
 })();

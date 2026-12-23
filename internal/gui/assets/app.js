@@ -170,6 +170,7 @@ async function api(path, body, heads, signal) {
   const had = same ? sameReads.get(path) : undefined;
   const res = await fetch("api/" + path, {
     method: body === undefined ? "GET" : "POST",
+    cache: path === "proxies/test" || path === "proxy/check" ? "no-store" : "default",
     headers: had ? { "Content-Type": "application/json", "X-Magpie-Had": had.tag } : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
@@ -20669,7 +20670,7 @@ function renderProxy(s, keep) {
     again: () => renderProxy(s, keep),
   });
   // its Test and what it found, drawn by proxies.js
-  modDraw("renderProxyCheck", () => import("./proxies.js"), () => renderProxyCheck(s, row));
+  modDraw("renderProxyCheck", () => import("./proxies.js"), () => renderProxyCheck(row));
   // the plugin downloads' and updates' rows, drawn by pluginproxy.js
   modDraw("renderPluginProxy", () => import("./pluginproxy.js"), () => renderPluginProxy(s, keep));
 }

@@ -88,6 +88,10 @@ origin where you trust all other pages, since paths share a browser origin.
 
 ## Constraints and failure behavior
 
+### Proxy checks
+
+Each call to POST /api/proxies/test or POST /api/proxy/check returns its own live measurement. [proxies.go](../../internal/gui/proxies.go) selects the route and [proxycheck.go](../../internal/gui/proxycheck.go) checks the trace response. [bindProxyTest](../../internal/gui/assets/proxies.js) ties the response to the active control and discards it when the view or choice changes. The AIGO picker requests a scan on every open. See [the GUI tests](../../internal/gui/tests/aigo-proxy-check.test.cjs) and [the connection tests](../../internal/gui/aigo_proxy_fresh_test.go).
+
 ### Appearance reads
 
 `lookPaint` in [`appearance.js`](../../internal/gui/assets/appearance.js)

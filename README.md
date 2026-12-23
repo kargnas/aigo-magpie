@@ -161,6 +161,12 @@ Pick a preset, paste a key. Model lists come from the vendor, with names and rea
   <img src="site/public/img/add-light.png" width="900" alt="Add provider: subscriptions to sign in to, vendors, relays and local servers">
 </picture>
 
+### Check a proxy
+
+In **Settings → Network and sharing**, choose **Test** beside a saved proxy. A green dot shows that the current test reached the trace service through the selected proxy. The line shows the round-trip time, exit IP and region. A failed connection shows its reason. A failed test request means the proxy status is unknown.
+
+Saved AIGO endpoints are tested on entry and every 30 seconds while this page is visible. A manual result clears after 30 seconds or when you leave the page, change the selection or start another test.
+
 ### Subscriptions
 
 An agent you're signed in to is a subscription with models behind it, so magpie offers it as a provider to every other agent. Add several accounts per subscription and magpie fails over between them.

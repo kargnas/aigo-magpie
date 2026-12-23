@@ -4,6 +4,7 @@
 
 // riskNoteOf
 import "./riskmark.js";
+import { bindProxyTest, proxyCheckNode } from "./proxies.js";
 
 // A Copilot account with data residency signs in at <name>.ghe.com (#723).
 const GHE_HOST = /^(https?:\/\/)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com\/?$/i;
@@ -291,55 +292,30 @@ function signInProxyForm(sub) {
   return form;
 }
 
-// the last Test: { agent, v, busy } while it runs, then { agent, v, out }
-let signTest = null;
-const signTestOf = (sub) => signTest?.agent === sub.agent && signTest.v === signProxyOf(signing) ? signTest : null;
-
-// signTestBtn: the sign-in's proxy checked through it alone, as the
-// sign-in will go
-function signTestBtn(sub) {
-  const mine = signTestOf(sub);
-  const b = el("button", "link proxy-test", t(mine?.busy ? "Testing…" : "Test"));
-  b.type = "button";
-  b.disabled = !!mine?.busy;
-  b.onclick = async (e) => {
-    e.stopPropagation();
-    const run = signTest = { agent: sub.agent, v: signProxyOf(signing), busy: true };
-    renderProviders();
-    let out;
-    try {
-      await import("./proxies.js");
-      // a built-in's sign-in hosts are asked through it too
-      out = await api("proxies/test", { choice: run.v, ...(sub.plugin ? {} : { agent: sub.agent, site: signing?.site || "" }) });
-    } catch (err) { out = { ok: false, error: t(err.message) }; }
-    if (signTest !== run) return;
-    signTest = { agent: run.agent, v: run.v, out };
-    if (signing?.agent === run.agent) renderProviders();
-  };
-  return b;
-}
-
-// signTestLine: what the Test found, for the proxy shown. A proxy that
-// failed says the sign-in won't go direct in its place.
-function signTestLine(sub) {
-  const out = signTestOf(sub)?.out;
-  if (!out) return null;
-  const line = el("span", "s proxy-check" + (out.ok ? "" : " why"), window.proxyCheckNode(out));
-  if (out.direct && signTest.v !== "direct") line.append(" · " + t("Direct"));
-  if (!out.ok && !out.direct) line.append(". " + t("The sign-in won't go direct in its place. Pick Direct to sign in without a proxy."));
-  line.setAttribute("role", "status");
-  return line;
+function signTestBtn(sub, tt) {
+  const test = el("button", "link proxy-test", t("Test"));
+  test.type = "button";
+  const flow = signing, choice = signProxyOf(flow), site = flow.site || "";
+  let line;
+  bindProxyTest(test, (signal) => api("proxies/test", { choice, ...(sub.plugin ? {} : { agent: sub.agent, site }) }, null, signal), (out) => {
+    line?.remove();
+    if (!out || signing !== flow || choice !== signProxyOf(flow) || site !== (flow.site || "")) return;
+    line = el("span", "s proxy-check" + (out.ok ? "" : " why"), proxyCheckNode(out));
+    if (out.direct && choice !== "direct") line.append(" · " + t("Direct"));
+    if (out.ok === false && !out.direct) line.append(". " + t("The sign-in won't go direct in its place. Pick Direct to sign in without a proxy."));
+    line.setAttribute("role", "status");
+    tt.append(line);
+  });
+  return test;
 }
 
 // signProxyRow: the proxy link and its Test in acts, put in tt (already
 // there when late), then the typed proxy's form and what the Test found
 window.signProxyRow = function (sub, tt, acts = el("span", "acts"), late) {
-  acts.append(signInProxyLink(sub), signTestBtn(sub));
+  acts.append(signInProxyLink(sub), signTestBtn(sub, tt));
   if (late) return;
   tt.append(acts);
   if (signing.askProxy) tt.append(signInProxyForm(sub));
-  const line = signTestLine(sub);
-  if (line) tt.append(line);
 };
 
 // cliGot: how far the download of the CLI a sign-in installs first is,

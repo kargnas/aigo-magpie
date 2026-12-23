@@ -30,6 +30,7 @@ function serve(lang, posts, urls) {
     const req = route.request(), url = new URL(req.url());
     urls.push(req.url());
     const json = (data, status = 200) => route.fulfill({ status, json: data });
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings });
@@ -103,7 +104,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // the address and its login, apart; the latency and the region
         await test.click();
-        await hintIs((await tr("Reachable, {ms} ms", { ms: 42 })) + " · " + japan[lang]);
+        await hintIs((await tr("{n} ms", { n: 42 })) + " · 203.0.113.9 · " + japan[lang]);
         assert.deepEqual(posts, [{ custom: true, url: "http://127.0.0.1:7890", user: "me", pass: PASS }]);
         assert(!urls.some((u) => u.includes("p%40ss") || u.includes(PASS)), "the password is in no address");
         assert.equal(await hint.evaluate((e) => e.classList.contains("err")), false);
@@ -122,7 +123,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await addr.fill("ftp://127.0.0.1:21");
         await hintIs(customHint);
         await test.click();
-        await hintIs(await tr("Unreachable: {error}", { error: await tr(BAD) }));
+        await hintIs(await tr("The test couldn't run: {error}", { error: await tr(BAD) }));
         if (lang !== "en") assert.notEqual(await tr(BAD), BAD, "the refusal is translated");
 
         // no address: it is asked for, nothing sent

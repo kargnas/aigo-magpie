@@ -24,6 +24,7 @@ function server(lang, posts) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data, status = 200, headers = {}) => route.fulfill({ status, headers, json: data });
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = ${JSON.stringify({ lang, theme: "light", web: true })};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" }, fx: cur.fx });
@@ -102,7 +103,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const row = list.locator(".saved-proxy").filter({ hasText: "VPS" });
         await row.getByText("SSH root@203.0.113.5:22", { exact: false }).waitFor();
         // tested at once
-        await row.getByText(l.ok, { exact: false }).waitFor();
+        await row.locator(".proxy-ok").waitFor();
+        assert.ok((await row.locator(".proxy-ok").getAttribute("title")).startsWith(l.ok));
         const saves = posts.filter((p) => p.save).map((p) => p.save);
         assert.deepEqual([saves.at(-1).url, saves.at(-1).user, saves.at(-1).pass], ["ssh://203.0.113.5:22", "root", "s3cret"]);
         assert.equal(posts.filter((p) => p.test).at(-1).test, "px3");

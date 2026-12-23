@@ -28,6 +28,7 @@ function serve(lang, posts) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings });
@@ -80,7 +81,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const grey = await hint.evaluate((e) => getComputedStyle(e).color);
         // the latency and the exit's region, in the reader's language
         await test.click();
-        const ok = (await tr("Reachable, {ms} ms", { ms: 42 })) + " · " + japan[lang];
+        const ok = (await tr("{n} ms", { n: 42 })) + " · 203.0.113.9 · " + japan[lang];
         await page.waitForFunction(([s]) => document.querySelector(".editor .proxy-pick .hint")?.textContent === s, [ok]);
         assert.deepEqual(posts, [{ test: "px1" }]);
         assert.equal(await hint.evaluate((e) => e.classList.contains("err")), false);

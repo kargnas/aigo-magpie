@@ -54,6 +54,7 @@ function serve(lang, posts, urls) {
     const req = route.request(), url = new URL(req.url());
     urls.push(req.url());
     const json = (data, status = 200) => route.fulfill({ status, json: data });
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings });
@@ -125,7 +126,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           `account Test ${JSON.stringify(tb)} isn't beside address ${JSON.stringify(ab)}`);
 
         await t0.click();
-        const okCustom = (await tr("Reachable, {ms} ms", { ms: 37 })) + " · " + japan[lang];
+        const okCustom = (await tr("{n} ms", { n: 37 })) + " · 203.0.113.8 · " + japan[lang];
         await page.waitForFunction(([s]) => document.querySelector('.editor .acct-proxy[data-user="me@example.com"] .proxy-out')?.textContent === s, [okCustom]);
         assert.deepEqual(posts.at(-1), { custom: true, url: "http://127.0.0.1:7890", user: "acctuser", pass: PASS });
         assert(!urls.some((u) => u.includes("p%40ss") || u.includes(PASS)), "password never in URL");
@@ -144,7 +145,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await addr0.fill("ftp://127.0.0.1:21");
         await page.waitForFunction(() => document.querySelector('.editor .acct-proxy[data-user="me@example.com"] .proxy-out')?.hidden === true);
         await t0.click();
-        const badErr = await tr("Unreachable: {error}", { error: await tr(BAD) });
+        const badErr = await tr("The test couldn't run: {error}", { error: await tr(BAD) });
         await page.waitForFunction(([s]) => document.querySelector('.editor .acct-proxy[data-user="me@example.com"] .proxy-out')?.textContent === s, [badErr]);
 
         // Empty address focuses input and sends nothing
@@ -181,7 +182,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Saved proxy Test on key0
         await kt0.click();
-        const okSaved = (await tr("Reachable, {ms} ms", { ms: 42 })) + " · " + japan[lang];
+        const okSaved = (await tr("{n} ms", { n: 42 })) + " · 203.0.113.9 · " + japan[lang];
         await page.waitForFunction(([s]) => document.querySelector('.editor .acct-proxy[data-key="aaaaaaaaaa"] .proxy-out')?.textContent === s, [okSaved]);
         assert.deepEqual(posts.at(-1), { id: "px1" });
         assert.equal(await kout0.evaluate((e) => e.classList.contains("err")), false);
