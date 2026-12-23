@@ -146,17 +146,8 @@ func TestSavedProxyTest(t *testing.T) {
 			t.Fatalf("%s: %s", p.Name, body)
 		}
 	}
-	for _, p := range state().SavedProxies {
-		if p.Check == nil || (p.Name == "Up") != p.Check.OK {
-			t.Fatalf("the last check of %s isn't kept: %+v", p.Name, p.Check)
-		}
-	}
 }
 
-// A proxy's latency is the round trip through it to the trace page, the
-// same on a first Test, which dials, as on the next, which doesn't: a
-// slow dial is left out, a slow answer is in. The exit's country comes
-// with it.
 func TestSavedProxyLatencyIsTheRoundTrip(t *testing.T) {
 	call, _ := proxiesRig(t)
 	const answer, dialing = 100 * time.Millisecond, 1500 * time.Millisecond
@@ -436,9 +427,6 @@ func TestSavedProxyGroup(t *testing.T) {
 // is saved or kept.
 func TestProviderCustomProxyTest(t *testing.T) {
 	call, state := proxiesRig(t)
-	proxyTestsMu.Lock()
-	before := len(proxyTests)
-	proxyTestsMu.Unlock()
 	const user, pass = "me", "p@ss:w/rd%20 x"
 	var auths []string
 	direct := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -531,12 +519,6 @@ func TestProviderCustomProxyTest(t *testing.T) {
 	}
 	if len(state().SavedProxies) != 0 {
 		t.Fatalf("a test saved a proxy: %+v", state().SavedProxies)
-	}
-	proxyTestsMu.Lock()
-	kept := len(proxyTests)
-	proxyTestsMu.Unlock()
-	if kept != before {
-		t.Fatalf("a test was kept: %d, %d before", kept, before)
 	}
 }
 

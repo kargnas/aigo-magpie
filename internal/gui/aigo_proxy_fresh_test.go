@@ -7,9 +7,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/settings"
@@ -17,9 +17,14 @@ import (
 
 func TestAIGOProxyTestAlwaysDialsFresh(t *testing.T) {
 	call, _ := proxiesRig(t)
+	var checks = make(chan string, 2)
 	var currentIP atomic.Value
 	currentIP.Store("198.51.100.10")
 	proxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cache-Control") != "no-cache, no-store" {
+			t.Error("trace request can reuse a cached reply")
+		}
+		checks <- r.URL.Query().Get("check")
 		fmt.Fprintf(rw, "fl=1\nip=%s\nloc=KR\n", currentIP.Load().(string))
 	}))
 	t.Cleanup(proxy.Close)
@@ -57,6 +62,9 @@ func TestAIGOProxyTestAlwaysDialsFresh(t *testing.T) {
 		t.Fatalf("second test: %s (%v)", body2, err)
 	}
 
+	if a, b := <-checks, <-checks; a == "" || b == "" || a == b {
+		t.Fatal("expected distinct trace URLs")
+	}
 	if got := dials.Load(); got != 2 {
 		t.Fatalf("expected 2 fresh dials across 2 tests, got %d (pooled keep-alive connection was reused)", got)
 	}
@@ -101,32 +109,43 @@ func TestAIGOProxyCheckAlwaysDialsFresh(t *testing.T) {
 	}
 }
 
-func TestAIGOSavedProxyCheckExpiresAfterTTL(t *testing.T) {
-	call, state := proxiesRig(t)
+func TestAIGOSavedProxyCheckIsRequestOnly(t *testing.T) {
+	call, _ := proxiesRig(t)
 	client, proxyURL, _ := proxyCheckRig(t)
-	oldClient := proxyTestClient
+	old := proxyTestClient
 	proxyTestClient = client
-	t.Cleanup(func() { proxyTestClient = oldClient })
-
-	oldTTL := proxyTestTTL
-	proxyTestTTL = 2 * time.Minute
-	t.Cleanup(func() { proxyTestTTL = oldTTL })
-
-	call("/api/proxies/save", `{"name":"Egress4","url":"`+proxyURL+`"}`)
-	id := settings.Load().Proxies[0].ID
-	call("/api/proxies/test", `{"id":"`+id+`"}`)
-
-	if got := state().SavedProxies[0].Check; got == nil || !got.OK {
-		t.Fatalf("expected fresh check to be returned, got %+v", got)
+	t.Cleanup(func() { proxyTestClient = old })
+	call("/api/proxies/save", `{"name":"Up","url":"`+proxyURL+`"}`)
+	call("/api/proxies/save", `{"name":"Down","url":"http://127.0.0.1:1"}`)
+	for _, p := range settings.Load().Proxies {
+		rec := httptest.NewRecorder()
+		handleProxyTest(rec, httptest.NewRequest(http.MethodPost, "/api/proxies/test", strings.NewReader(`{"id":"`+p.ID+`"}`)))
+		var result proxyTestJSON
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.OK != (p.Name == "Up") {
+			t.Fatalf("%s: %s", p.Name, rec.Body)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Error("test result is cacheable")
+		}
+		_, body := call("/api/settings", "")
+		var prefs struct{ Proxies []map[string]json.RawMessage }
+		if err := json.Unmarshal([]byte(body), &prefs); err != nil || len(prefs.Proxies) != 2 {
+			t.Fatalf("invalid settings: %v", err)
+		}
+		for _, row := range prefs.Proxies {
+			if _, ok := row["check"]; ok {
+				t.Errorf("settings replayed a result after testing %s", p.Name)
+			}
+		}
 	}
+}
 
-	proxyTestsMu.Lock()
-	c := proxyTests[id]
-	c.At = time.Now().Add(-10 * time.Minute).Unix()
-	proxyTests[id] = c
-	proxyTestsMu.Unlock()
-
-	if got := state().SavedProxies[0].Check; got != nil {
-		t.Fatalf("expected stale cached check older than TTL to be omitted, got %+v", got)
+func TestAIGOProxyRejectsInvalidTrace(t *testing.T) {
+	client, proxyURL, _ := proxyCheckRig(t, "ip=not-an-address\nloc=KR\n")
+	old := proxyTestClient
+	proxyTestClient = client
+	t.Cleanup(func() { proxyTestClient = old })
+	if out := testProxy(context.Background(), proxyURL); out.OK || out.IP != "" {
+		t.Fatalf("invalid trace was trusted: %+v", out)
 	}
 }

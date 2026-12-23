@@ -148,6 +148,11 @@ func traceLeg(ctx context.Context, client *http.Client) proxyLeg {
 	if err != nil {
 		return proxyLeg{Error: err.Error()}
 	}
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set("Pragma", "no-cache")
+	q := req.URL.Query()
+	q.Set("check", fmt.Sprint(start.UnixNano()))
+	req.URL.RawQuery = q.Encode()
 	resp, err := client.Do(req)
 	if err != nil {
 		// a proxy's password can be in the error's URL
@@ -173,8 +178,11 @@ func traceLeg(ctx context.Context, client *http.Client) proxyLeg {
 			leg.Loc = strings.TrimSpace(v)
 		}
 	}
-	if leg.IP == "" {
-		leg.Error = "no address in the answer"
+	if err := sc.Err(); err != nil {
+		return proxyLeg{Error: err.Error()}
+	}
+	if net.ParseIP(leg.IP) == nil {
+		return proxyLeg{Error: "no valid address in the answer"}
 	}
 	return leg
 }
@@ -196,6 +204,7 @@ func redactProxyErr(s string) string {
 }
 
 func handleProxyCheck(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Cache-Control", "no-store")
 	proxy, source := netproxy.Describe()
 	through := source == "settings" || source == "environment" || source == "system"
 	out := checkProxy(r.Context(), http.DefaultClient, r.Context(), through)

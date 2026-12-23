@@ -41,8 +41,7 @@ type savedProxyJSON struct {
 	Using   string   `json:"using,omitempty"`
 	// Uses is where it is chosen: Settings' own two, then providers,
 	// accounts and keys, and the groups it is in
-	Uses  []proxyUseJSON `json:"uses,omitempty"`
-	Check *proxyTestJSON `json:"check,omitempty"`
+	Uses []proxyUseJSON `json:"uses,omitempty"`
 }
 
 type proxyUseJSON struct {
@@ -98,17 +97,9 @@ func (o proxyTestJSON) failed(err error) proxyTestJSON {
 // proxyTestClient makes the check's request; a test swaps its own.
 var proxyTestClient = http.DefaultClient
 
-var (
-	proxyTestsMu sync.Mutex
-	proxyTests   = map[string]proxyTestJSON{}
-	proxyTestTTL = 5 * time.Minute
-)
-
 func savedProxies() []savedProxyJSON {
 	cur := settings.Load()
 	var out []savedProxyJSON
-	proxyTestsMu.Lock()
-	defer proxyTestsMu.Unlock()
 	for _, p := range cur.Proxies {
 		ref := settings.ProxyRef(p.ID)
 		row := savedProxyJSON{ID: p.ID, Name: p.Name, URL: p.URL, User: p.User, HasPass: p.Pass != "", HasKey: p.Key != ""}
@@ -138,10 +129,6 @@ func savedProxies() []savedProxyJSON {
 			if g.IsGroup() && slices.Contains(g.Members, p.ID) {
 				row.Uses = append(row.Uses, proxyUseJSON{Where: "group", Group: g.ID})
 			}
-		}
-		if c, ok := proxyTests[p.ID]; ok && (proxyTestTTL <= 0 || time.Since(time.Unix(c.At, 0)) <= proxyTestTTL) {
-			c := c
-			row.Check = &c
 		}
 		out = append(out, row)
 	}
@@ -268,12 +255,8 @@ func handleProxySave(rw http.ResponseWriter, r *http.Request) {
 		fail(rw, err)
 		return
 	}
-	netproxy.CloseSSH(p.ID) // its tunnel logs in again, as saved
-	provider.ProxyEdited()  // Claude Code's env holds an address, not the name
-	// what it was checked as no longer says anything about it
-	proxyTestsMu.Lock()
-	delete(proxyTests, p.ID)
-	proxyTestsMu.Unlock()
+	netproxy.CloseSSH(p.ID)                 // its tunnel logs in again, as saved
+	provider.ProxyEdited()                  // Claude Code's env holds an address, not the name
 	rw.Header().Set("X-Magpie-Proxy", p.ID) // the page tests what it saved
 	writeJSON(rw, settingsState())
 }
@@ -342,15 +325,13 @@ func handleProxyDelete(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	netproxy.CloseSSH(in.ID)
-	proxyTestsMu.Lock()
-	delete(proxyTests, in.ID)
-	proxyTestsMu.Unlock()
 	writeJSON(rw, settingsState())
 }
 
 // handleProxyTest asks the trace page through one saved proxy (by id), or
 // through one being typed (its address and login, unsaved).
 func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Cache-Control", "no-store")
 	var in proxyIn
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		fail(rw, err)
@@ -406,11 +387,6 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out = testProxy(r.Context(), addr)
-	}
-	if in.ID != "" && strings.TrimSpace(in.URL) == "" {
-		proxyTestsMu.Lock()
-		proxyTests[p.ID] = out
-		proxyTestsMu.Unlock()
 	}
 	writeJSON(rw, out)
 }
@@ -486,6 +462,7 @@ func reachHost(ctx context.Context, host string) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Cache-Control", "no-cache, no-store")
 	c := *proxyTestClient
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
@@ -592,8 +569,6 @@ func sshTested(p settings.NamedProxy, out proxyTestJSON) proxyTestJSON {
 // testProxy asks the trace page through addr. Its Ms is the latency
 // through the proxy: from the request written to the answer's first
 // byte, one round trip to the trace page and back through the proxy.
-// The whole request's time would count a new connection's dial, tunnel
-// and TLS on a first Test and not on the next one, which reuses it.
 func testProxy(ctx context.Context, addr string) proxyTestJSON {
 	// the transport calls these from its own goroutines
 	start := time.Now()
