@@ -101,6 +101,7 @@ var proxyTestClient = http.DefaultClient
 var (
 	proxyTestsMu sync.Mutex
 	proxyTests   = map[string]proxyTestJSON{}
+	proxyTestTTL = 5 * time.Minute
 )
 
 func savedProxies() []savedProxyJSON {
@@ -138,7 +139,7 @@ func savedProxies() []savedProxyJSON {
 				row.Uses = append(row.Uses, proxyUseJSON{Where: "group", Group: g.ID})
 			}
 		}
-		if c, ok := proxyTests[p.ID]; ok {
+		if c, ok := proxyTests[p.ID]; ok && (proxyTestTTL <= 0 || time.Since(time.Unix(c.At, 0)) <= proxyTestTTL) {
 			c := c
 			row.Check = &c
 		}
@@ -481,7 +482,7 @@ func testChoice(ctx context.Context, c string, hosts ...string) proxyTestJSON {
 func reachHost(ctx context.Context, host string) error {
 	ctx, cancel := context.WithTimeout(ctx, proxyTraceTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/", nil)
+	req, err := http.NewRequestWithContext(netproxy.Fresh(ctx), http.MethodHead, "https://"+host+"/", nil)
 	if err != nil {
 		return err
 	}
@@ -510,7 +511,7 @@ func traceChoice(ctx context.Context, c string) proxyTestJSON {
 		}
 		return traceChoice(ctx, "direct")
 	case c == "direct":
-		leg := traceLeg(netproxy.With(ctx, "direct"), proxyTestClient)
+		leg := traceLeg(netproxy.Fresh(netproxy.With(ctx, "direct")), proxyTestClient)
 		out.Ms, out.IP, out.Loc, out.Direct = leg.Ms, leg.IP, leg.Loc, true
 		if leg.Error != "" {
 			out.Error = redactProxyErr(leg.Error)
@@ -601,7 +602,7 @@ func testProxy(ctx context.Context, addr string) proxyTestJSON {
 		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(int64(time.Since(start))) },
 		GotFirstResponseByte: func() { first.Store(int64(time.Since(start))) },
 	})
-	leg := throughLeg(netproxy.With(ctx, addr), proxyTestClient)
+	leg := throughLeg(netproxy.Fresh(netproxy.With(ctx, addr)), proxyTestClient)
 	out := proxyTestJSON{Ms: leg.Ms, IP: leg.IP, Loc: leg.Loc, At: time.Now().Unix()}
 	if w, f := wrote.Load(), first.Load(); w > 0 && f > w {
 		out.Ms = max(time.Duration(f-w).Milliseconds(), 1)

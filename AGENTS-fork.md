@@ -5,7 +5,7 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`)
-- **Latest fork release tag**: `v0.1.7042-aigo.3`
+- **Latest fork release tag**: `v0.1.7042-aigo.4`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -32,7 +32,7 @@ These rules apply to every screen this fork adds or changes.
 ### P2 — AIGO Egress Proxy Picker in Magpie GUI
 - **Purpose & retention**: When Magpie's GUI runs behind AIGO's GUI listener, admins can pick AIGO-discovered host egress proxies (`GET /__aigo/egress-proxies`, `POST /__aigo/egress-proxies/scan`) beside every custom proxy input and one-click import healthy proxies into Settings › Network › Saved proxies. Silent no-op when Magpie runs standalone (404) or `egressProxies` is unset. Keep as minimal 1-line lazy imports.
 - **Entrypoints & implementation**:
-  - `internal/gui/assets/aigoproxies.js` (`window.aigoProxyAttach`, `window.aigoProxyImportBtn`)
+  - `internal/gui/assets/aigoproxies.js` (`window.aigoProxyAttach`, `window.aigoProxyImportBtn`, `window.aigoProxySyncSaved` — auto-retests saved AIGO egress proxies when Magpie's cached check is missing, older than AIGO's latest health scan, or disagrees on exit IP / health)
   - `internal/gui/assets/app.js` (`proxyRowParts` covers both `proxyPicker` and `proxyLine` via `{ after: saved }`, plus `proxyRow`, and `withSavedMode` uses disambiguated `"proxy: Saved"` label)
   - `internal/gui/assets/i18n.js` (`"proxy: Saved"` key so Korean renders `"프리셋"` on proxy mode buttons without altering the `"Saved": "저장했어요"` save toast)
   - `internal/gui/assets/signsheets.js` (`signInProxyForm`)
@@ -51,7 +51,8 @@ These rules apply to every screen this fork adds or changes.
   - `internal/gui/assets/proxies.js` (`proxyCheckLine(out, said)` and `proxyCheckNode`, drawn by `renderSavedProxies` for saved-proxy rows and by `say` in `proxyPickTest` for the provider editor's hint and an account's or key's proxy line)
   - `internal/gui/assets/signsheets.js` (`signTestLine` draws `window.proxyCheckNode`)
   - `internal/gui/assets/app.css` (`.proxy-ok::before`)
-  - Tests: `internal/gui/tests/aigo-proxy-check.test.cjs`, `internal/gui/aigo_proxies_embed_test.go`
+  - `internal/gui/proxies.go`, `internal/gui/proxycheck.go` (wrap every proxy test — `testProxy`, `checkProxy`, `traceChoice`, `reachHost` — with `netproxy.Fresh` so pooled keep-alive connections can never return a stale exit IP or hide a dead tunnel, and expire cached `proxyTests` after `proxyTestTTL` = 5m so stale results never show as live)
+  - Tests: `internal/gui/tests/aigo-proxy-check.test.cjs`, `internal/gui/aigo_proxies_embed_test.go`, `internal/gui/aigo_proxy_fresh_test.go`
 - **Upstream tests left as upstream wrote them**: `saved-proxies`, `account-proxy-test`, `provider-proxy-custom-test`, `provider-proxy-pick-test`, `saved-ssh-proxy` and `signin-proxy-first` under `internal/gui/tests/` still expect `Reachable, {ms} ms`. Since P2 they also fail earlier in this fork, because their mock servers answer `/__aigo/egress-proxies` with `ENOENT`. Editing them would conflict on every sync, so the fork test above stands in for them.
 - **Upstream search (2026-12-22)**: `gh search issues 'proxy test exit IP' --repo yetone/magpie` (0), `gh search prs 'proxy test exit IP' --repo yetone/magpie` (0), `gh search issues 'saved proxy reachable green dot' --repo yetone/magpie` (0), `gh search prs 'saved proxy reachable green dot' --repo yetone/magpie` (0), `gh search issues 'proxy saved preset' --repo yetone/magpie` (0), `gh search prs 'proxy saved preset' --repo yetone/magpie` (0).
 - **Verify**:

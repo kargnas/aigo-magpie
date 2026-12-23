@@ -48,7 +48,11 @@ function testSavedProxy(id, draw = renderSettings) {
   proxyChecks[id] = { busy: true };
   draw();
   return api("proxies/test", { id })
-    .then((o) => { proxyChecks[id] = { out: o }; })
+    .then((o) => {
+      proxyChecks[id] = { out: o };
+      const saved = prefs?.proxies?.find((p) => p.id === id);
+      if (saved) saved.check = o;
+    })
     .catch((e) => { proxyChecks[id] = { out: { ok: false, error: t(e.message) } }; })
     .finally(draw);
 }
@@ -194,7 +198,10 @@ window.renderSavedProxies = function (s) {
     r.classList.add("proxy-add");
     r.append(who, el("div", "val"));
     r.lastChild.append(add);
-    import("./aigoproxies.js").then(() => window.aigoProxyImportBtn(r.lastChild, s.proxies || [], done), () => {});
+    import("./aigoproxies.js").then(() => {
+      window.aigoProxyImportBtn(r.lastChild, s.proxies || [], done);
+      window.aigoProxySyncSaved(s.proxies || [], proxyChecks, (id) => testSavedProxy(id, () => { if (!proxyForm) renderSettings(); }));
+    }, () => {});
     box.append(r);
   }
 };

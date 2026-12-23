@@ -5,6 +5,7 @@
   const CACHE_MS = 15000;
   let cache = null;
   let inFlight = null;
+  const synced = {};
 
   function normURL(u) {
     return String(u || "").trim().toLowerCase().replace(/\/+$/, "");
@@ -218,6 +219,39 @@
         }
       };
       valContainer.append(btn);
+    });
+  };
+
+  window.aigoProxySyncSaved = function (existingProxies, proxyChecks, testFn) {
+    if (!existingProxies || !existingProxies.length || typeof testFn !== "function") return;
+    loadEgress(false).then((data) => {
+      if (!data.configured || !Array.isArray(data.proxies) || !data.proxies.length) return;
+      const byURL = new Map();
+      for (const ep of data.proxies) {
+        if (ep.socks5Url) byURL.set(normURL(ep.socks5Url), ep);
+        if (ep.httpUrl) byURL.set(normURL(ep.httpUrl), ep);
+      }
+      const snapAt = data.checkedAt ? Math.floor(Date.parse(data.checkedAt) / 1000) : 0;
+      const toRetest = [];
+      for (const p of existingProxies) {
+        if (!p || !p.id || p.members?.length) continue;
+        const ep = byURL.get(normURL(p.url));
+        if (!ep) continue;
+        const chk = proxyChecks && proxyChecks[p.id];
+        if (chk && chk.busy) continue;
+        const out = (chk && chk.out) || p.check;
+        const outAt = Number(out && out.at) || 0;
+        const missing = !out;
+        const ipChanged = !!(ep.egressIp && out && out.ok && out.ip && out.ip !== ep.egressIp);
+        const healthChanged = !!(out && Boolean(out.ok) !== Boolean(ep.healthy));
+        const older = snapAt > 0 && outAt < snapAt;
+        if (!missing && !ipChanged && !healthChanged && !older) continue;
+        const key = snapAt + "|" + (ep.egressIp || "") + "|" + (ep.healthy ? "1" : "0");
+        if (synced[p.id] === key) continue;
+        synced[p.id] = key;
+        toRetest.push(p.id);
+      }
+      for (const id of toRetest) testFn(id);
     });
   };
 })();

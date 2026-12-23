@@ -70,10 +70,10 @@ func checkProxy(ctx context.Context, client *http.Client, via context.Context, t
 	if through {
 		out.Through = &proxyLeg{}
 		wg.Add(1)
-		go func() { defer wg.Done(); *out.Through = throughLeg(via, client) }()
+		go func() { defer wg.Done(); *out.Through = throughLeg(netproxy.Fresh(via), client) }()
 	}
 	wg.Add(1)
-	go func() { defer wg.Done(); out.Direct = traceLeg(netproxy.With(ctx, "direct"), client) }()
+	go func() { defer wg.Done(); out.Direct = traceLeg(netproxy.Fresh(netproxy.With(ctx, "direct")), client) }()
 	wg.Wait()
 	return out
 }
