@@ -5,7 +5,7 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`)
-- **Latest fork release tag**: `v0.1.7042-aigo.5`
+- **Latest fork release tag**: `v0.1.7042-aigo.6`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -58,6 +58,16 @@ These rules apply to every screen this fork adds or changes.
 - **Verify**:
   - `NODE_PATH=<node_modules that holds playwright> node internal/gui/tests/aigo-proxy-check.test.cjs`
   - `go test -count=1 -run TestAIGOProxiesAssetEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+
+### P4 — Cross-Process Lock and Reload for `usage-feed.jsonl`
+- **Purpose & retention**: During zero-downtime blue/green Magpie switches sharing `/config`, two processes can briefly overlap. Without cross-process locking and reload-on-change, `usage-feed.jsonl` suffers silent row drops and cursor divergence. Drop once upstream merges `yetone/magpie#11228` (`https://github.com/yetone/magpie/issues/11228`, branch `kargnas/magpie-fork:fix/usage-feed-filelock`).
+- **Entrypoints & implementation**:
+  - `internal/usage/feed.go` (`lockFeedFile`, `feedFileStamp`, `statFeedFile`, `feedFileSame`, skip no-op `feedRewrite` in `feedPrune`)
+  - Test: `internal/usage/feed_multiprocess_test.go` (`TestFeedReloadsAcrossProcessesWithoutLosingRows`, `TestFeedLockSerializesAndFailsClosedWhenHeld`, `TestFeedReloadsWhenJournalDeletedByAnotherProcess`, `TestFeedPruneSkipsNoopRewriteAfterReload`)
+- **Upstream issue (2026-12-23)**: `https://github.com/yetone/magpie/issues/11228` (PR creation on `yetone/magpie` is collaborator-only per `docs/contributors.md`).
+- **Verify**:
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestFeed' ./internal/usage/` → `ok github.com/yetone/magpie/internal/usage`
+  - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
 ## Sync History
 
