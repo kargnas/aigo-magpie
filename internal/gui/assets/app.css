@@ -3370,6 +3370,8 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .gw-keys .gw-key-more { flex: none; color: var(--muted); }
 /* the account groups a key's accounts may name (LeiWang_2000 on X) */
 .editor.acct-groups { grid-template-columns: minmax(0, 1fr); }
+/* the keys issued under a key, folded below the list (AIGO fork, P5) */
+.gw-issued > .gw-keys { margin-top: 6px; }
 .acct-groups .agp-list { margin: 10px 0; }
 .acct-groups .agp-row + .agp-row { border-top: 1px solid var(--line-2); }
 .acct-groups .agp-name { flex: 1 1 8em; min-width: 0; height: 26px; }

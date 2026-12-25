@@ -69,6 +69,18 @@ These rules apply to every screen this fork adds or changes.
   - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestFeed' ./internal/usage/` → `ok github.com/yetone/magpie/internal/usage`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
+### P5 — Issued Keys Folded under Their Issuer on the Gateway Page
+- **Purpose & retention**: AIGO issues one gateway key per member under `aigo-issuer`, so the Gateway page listed as many keys as there are members among the few the admin made. The issued keys of a key are now one line below the list, closed by default. Opened, they are listed by name with a search over 9 keys. Connect's key picker offers no issued key. Drop once upstream folds or filters issued keys.
+- **Entrypoints & implementation**:
+  - `internal/gui/assets/plugins/gateway/keys.js` (`issuedApart`, `issuedFolds`, `issuedToggle`, `issuedFind`, `issuedNarrow`, `issuedFocus`, called from `renderGatewayKeys`; `gatewayKeysArrange` sends the place in the whole order, since the list leaves the issued keys out)
+  - `internal/gui/assets/plugins/gateway/client.js` (`renderConnect` leaves out keys with an `issuer`)
+  - `internal/gui/assets/app.css` (`.gw-issued`), `internal/gui/assets/i18n.js` (`"Keys issued by {name} · {n}"`)
+  - Tests: `internal/gui/tests/aigo-issued-keys.test.cjs`, `internal/gui/aigo_issued_keys_embed_test.go`
+- **Upstream search (2026-12-25)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `issued keys list fold`, `issued key gateway page`, `gateway keys search` and `collapse gateway keys` (0 each).
+- **Verify**:
+  - `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/aigo-issued-keys.test.cjs`
+  - `go test -tags nogui -count=1 -run TestAIGOIssuedKeysFoldEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+
 ## Sync History
 
 - **2026-12-22**: Initial fork on `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`), tag `v0.1.5757-aigo.1` (`ae2b6894963b369c8aa13289cb0268f094c0f347`).

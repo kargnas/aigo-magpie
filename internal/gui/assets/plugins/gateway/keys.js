@@ -231,8 +231,8 @@ function copyCallerKeyBtn(k) {
 
 function renderGatewayKeys() {
   // a drag in progress keeps its rows: the list is drawn when it ends
-  if (gatewayKeysArranging) { gatewayKeysRenderPending = true; return; }
-  const box = $("#gatewayKeys");
+  if (gatewayKeysArranging || issuedComposing) { gatewayKeysRenderPending = true; return; }
+  const box = $("#gatewayKeys"), refocus = issuedFocus();
   $("#gatewayKeysBlock").hidden = !gwKeysShown();
   $("#gatewayKeysOff").hidden = gwKeysShown();
   box.replaceChildren();
@@ -247,7 +247,7 @@ function renderGatewayKeys() {
     return;
   }
   const rows = [];
-  for (const k of gatewayKeys) {
+  for (const k of issuedApart()) {
     const row = el("div", "acc" + (k.off ? " off" : " in-use"));
     rows.push(row);
     row.dataset.key = k.id;
@@ -266,7 +266,8 @@ function renderGatewayKeys() {
   if (gatewayKeyDraft !== null) list.append(gatewayKeyForm());
   else if (!gatewayKeys.length) list.append(el("div", "none", t("No gateway keys yet")));
   box.append(list);
-  gatewayKeysArrange(list, rows);
+  gatewayKeysArrange(list, issuedFolds(box, rows));
+  refocus();
   const page = gatewayKeyPage();
   if (page) box.append(page);
 }
@@ -309,13 +310,15 @@ function gatewayKeysArrange(list, rows) {
     const from = rows.indexOf(row);
     if (gatewayKeysBusy || to < 0 || to >= rows.length || to === from) return;
     const id = row.dataset.key, focus = document.activeElement === row;
+    // the list leaves the issued keys out, and the order counts them
+    const at = (i) => gatewayKeys.findIndex((k) => k.id === rows[i].dataset.key), index = at(to);
     const next = [...gatewayKeys];
-    next.splice(to, 0, ...next.splice(from, 1));
+    next.splice(index, 0, ...next.splice(at(from), 1));
     gatewayKeys = next;
     renderGatewayKeys();
     const refocus = () => { if (focus) $(`#gatewayKeys .acc[data-key="${CSS.escape(id)}"]`)?.focus({ preventScroll: true }); };
     refocus();
-    if (await gatewayKeyAction("move-key", { key: id, index: to })) status(t("Gateway key order saved"), "ok");
+    if (await gatewayKeyAction("move-key", { key: id, index })) status(t("Gateway key order saved"), "ok");
     else await loadGatewayKeys(); // not saved: the order as it is kept
     refocus();
   };
@@ -340,6 +343,96 @@ function gatewayKeysArrange(list, rows) {
         gatewayKeysArranged);
     };
   }
+}
+
+// AIGO fork (AGENTS-fork.md P5): AIGO issues a key for each of its members,
+// so the keys issued under a key are folded into one line of its own, below
+// the keys the user made. Opened, they are listed by name, with a search
+// once they are more than a look takes in. What is open is kept across
+// reloads, and the rows are drawn only while it is.
+const ISSUED_FIND_OVER = 9; // as an editor's accounts (acctfind.js)
+const issuedFinds = new Map(); // issuer → its search, kept over a redraw
+let issuedComposing = false, issuedOpen = new Set();
+try { issuedOpen = new Set(JSON.parse(localStorage.getItem("magpie.gwIssuedOpen") || "[]")); } catch {}
+
+function issuedApart() {
+  const ids = new Set(gatewayKeys.map((k) => k.id)), issued = (k) => ids.has(k.issuer);
+  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  return [...gatewayKeys.filter((k) => !issued(k)),
+    ...gatewayKeys.filter((k) => issued(k) && issuedOpen.has(k.issuer)).sort((a, b) => byName.compare(a.name, b.name))];
+}
+
+// issuedFolds puts the issued keys' rows under their issuers' folds and
+// gives back the rows left in the list
+function issuedFolds(box, rows) {
+  const folded = new Set();
+  for (const issuer of gatewayKeys) {
+    const ids = new Set(gatewayKeys.filter((k) => k.issuer === issuer.id).map((k) => k.id)), n = ids.size;
+    if (!n) continue;
+    const [fold] = advFold({ cls: "gw-issued", inner: false, open: issuedOpen.has(issuer.id),
+      label: t("Keys issued by {name} · {n}", { name: issuer.name, n }), keep: (open) => issuedToggle(issuer.id, open) });
+    fold.dataset.issuer = issuer.id;
+    box.append(fold);
+    if (!fold.open) continue;
+    const list = el("div", "accts gw-keys"), none = el("div", "none", t("No matches."));
+    if (n > ISSUED_FIND_OVER) list.append(issuedFind(issuer.id));
+    for (const r of rows) {
+      if (!ids.has(r.dataset.key)) continue;
+      folded.add(r);
+      list.append(r);
+    }
+    list.append(none);
+    fold.append(list);
+    issuedNarrow(list);
+  }
+  return rows.filter((r) => !folded.has(r));
+}
+
+function issuedToggle(id, open) {
+  if (open === issuedOpen.has(id)) return; // a fold drawn open says so too
+  if (open) issuedOpen.add(id);
+  else issuedOpen.delete(id), issuedFinds.delete(id);
+  try { localStorage.setItem("magpie.gwIssuedOpen", JSON.stringify([...issuedOpen])); } catch {}
+  renderGatewayKeys();
+}
+
+function issuedFind(id) {
+  const bar = el("div", "login-pick-bar login-pick-find");
+  if (!issuedFinds.has(id)) {
+    const q = input("", t("Search keys"), "search");
+    q.setAttribute("aria-label", t("Search keys"));
+    q.oninput = () => issuedNarrow(q.closest(".accts"));
+    q.addEventListener("compositionstart", () => { issuedComposing = true; });
+    q.addEventListener("compositionend", () => { issuedComposing = false; gatewayKeysArranged(); });
+    issuedFinds.set(id, q);
+  }
+  bar.append(issuedFinds.get(id));
+  return bar;
+}
+
+function issuedNarrow(list) {
+  const words = (list.querySelector('input[type="search"]')?.value || "").trim().toLowerCase().split(/\s+/);
+  let first = true;
+  for (const r of list.querySelectorAll(".acc[data-key]")) {
+    const k = gatewayKeys.find((x) => x.id === r.dataset.key), text = (k.name + " " + k.masked).toLowerCase();
+    r.hidden = !words.every((w) => text.includes(w));
+    r.classList.toggle("acct-first", !r.hidden && first);
+    if (!r.hidden) first = false;
+  }
+  list.querySelector(":scope > .none").hidden = !first;
+}
+
+// issuedFocus: a redraw keeps the keyboard on the search or the fold it is on
+function issuedFocus() {
+  const was = document.activeElement, fold = was?.closest?.(".gw-issued");
+  if (!fold) return () => {};
+  const find = was.type === "search", { selectionStart, selectionEnd } = was;
+  return () => {
+    const now = find ? was : was.matches("summary") && $(`#gatewayKeys .gw-issued[data-issuer="${CSS.escape(fold.dataset.issuer)}"] > summary`);
+    if (!now?.isConnected) return;
+    now.focus({ preventScroll: true });
+    if (find) now.setSelectionRange(selectionStart, selectionEnd);
+  };
 }
 
 // the key page (the gateway's /me): where a key's holder, with their key
