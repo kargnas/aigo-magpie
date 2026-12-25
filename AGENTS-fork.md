@@ -1,6 +1,6 @@
 # AGENTS-fork.md — AIGO Fork of Magpie
 
-- **Fork repo (`origin`)**: `kargnas/aigo-magpie` (private)
+- **Fork repo (`origin`)**: `kargnas/aigo-magpie` (public)
 - **Upstream repo (`upstream`)**: `https://github.com/yetone/magpie.git`
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
