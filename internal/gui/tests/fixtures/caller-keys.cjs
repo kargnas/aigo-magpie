@@ -85,6 +85,8 @@ function fixture(lang, theme, events, options = {}) {
         ...(lan ? { lan, lanURLs } : {}), ...container(), ...publicURL() } } : {}) })};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/favicon.ico") return route.fulfill({ status: 204 });
+    // magpie on its own, not behind AIGO (AGENTS-fork.md P2)
+    if (url.pathname.startsWith("/__aigo/")) return route.fulfill({ status: 404 });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme, ...(options.settings || {}) } });
     if (url.pathname === "/api/providers") return json({
       providers: [{ id: "relay", name: "Relay", icon: "generic", models: [{ id: "m", name: "Model", on: true }], agents: [] }],

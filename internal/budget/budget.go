@@ -94,6 +94,7 @@ type sums struct {
 	input, output, cacheRead, cacheWrite int64
 	cost                                 float64
 	unpriced                             int
+	last                                 time.Time // of its calls, the latest
 	// own: not read from the log but counted by this process from before
 	// the window began, for when the log can't be read (sumsFor)
 	own bool
@@ -121,6 +122,9 @@ func (s *sums) add(r usage.Record, cost float64, priced bool) {
 	s.cost += cost
 	if !priced {
 		s.unpriced++
+	}
+	if r.Time.After(s.last) {
+		s.last = r.Time
 	}
 }
 
@@ -372,6 +376,7 @@ type Status struct {
 	Tokens   int64                `json:"tokens"`
 	Cost     float64              `json:"cost"`
 	Unpriced int                  `json:"unpriced,omitempty"`
+	last     time.Time            // the latest of Calls, for Spending
 	// InFlight requests, and the tokens and cost they are reserved at
 	InFlight     int     `json:"inFlight,omitempty"`
 	Reserved     int64   `json:"reserved,omitempty"`
@@ -473,7 +478,7 @@ func windowsAt(ls []*access.Limit, now time.Time) (starts, resets []time.Time, s
 }
 
 func status(keyID string, l *access.Limit, s *sums, h *held, reset time.Time, u share) Status {
-	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Monthly: l.Monthly, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced,
+	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Monthly: l.Monthly, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced, last: s.last,
 		TokenLimit: l.Tokens, CostLimit: l.Cost, CacheReads: l.CacheReads, Models: l.Models,
 		Account: l.Account, AccountWindow: l.AccountWindow, ResetUnknown: reset.IsZero()}
 	if l.UsedPct > 0 {
@@ -550,9 +555,10 @@ type Spend struct {
 // are those a limit counts: the key's own, and those of keys issued
 // under it.
 type Spending struct {
-	Today Spend `json:"today"`
-	Month Spend `json:"month"`
-	Total Spend `json:"total"`
+	Today Spend     `json:"today"`
+	Month Spend     `json:"month"`
+	Total Spend     `json:"total"`
+	Last  time.Time `json:"last,omitzero"` // its latest call (AIGO fork, P5)
 }
 
 // spendWindows are Spending's windows as limits with no cap: today and
@@ -576,7 +582,7 @@ func AllWithSpend(keys []access.Key, now time.Time) ([][]Status, []Spending) {
 	for i := range all {
 		n := len(all[i]) - len(spendWindows)
 		w := all[i][n:]
-		spend[i] = Spending{Today: of(w[0]), Month: of(w[1]), Total: of(w[2])}
+		spend[i] = Spending{Today: of(w[0]), Month: of(w[1]), Total: of(w[2]), Last: w[2].last}
 		if all[i] = all[i][:n:n]; n == 0 {
 			all[i] = nil // as AllOf has none
 		}
