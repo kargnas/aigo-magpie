@@ -6,10 +6,11 @@ import (
 	"testing"
 )
 
-func TestAIGOIssuedKeysFoldEmbedded(t *testing.T) {
+func TestAIGOIssuedKeysMapEmbedded(t *testing.T) {
 	for file, want := range map[string]string{
-		"assets/plugins/gateway/keys.js":   "issuedFolds(box, rows)",
+		"assets/plugins/gateway/keys.js":   "issuedMaps(box);",
 		"assets/plugins/gateway/client.js": "!k.off && !k.issuer",
+		"assets/app.css":                   ".gw-map {",
 		"assets/i18n.js":                   `"Keys issued by {name} · {n}": "{name} 키로 발급한 키 · {n}개"`,
 	} {
 		raw, err := fs.ReadFile(assets, file)

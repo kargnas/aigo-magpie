@@ -75,6 +75,7 @@ async function loadGatewayKeys() {
     gatewayAccountGroups = out.accountGroups || gatewayAccountGroups;
     gatewayUsageHidden = !!out.usageHidden;
     gatewayKeysErr = "";
+    issuedPlaces = [];
     renderGatewayKeys();
     if (view === "gateway" && providers) selectConnectKey(connectKeyID);
   } catch (e) {
@@ -231,11 +232,11 @@ function copyCallerKeyBtn(k) {
 
 function renderGatewayKeys() {
   // a drag in progress keeps its rows: the list is drawn when it ends
-  if (gatewayKeysArranging || issuedComposing) { gatewayKeysRenderPending = true; return; }
-  const box = $("#gatewayKeys"), refocus = issuedFocus();
+  if (gatewayKeysArranging) { gatewayKeysRenderPending = true; return; }
+  const box = $("#gatewayKeys");
   $("#gatewayKeysBlock").hidden = !gwKeysShown();
   $("#gatewayKeysOff").hidden = gwKeysShown();
-  box.replaceChildren();
+  for (const c of [...box.children]) if (!c.matches(".gw-issued")) c.remove();
   $("#addGatewayKey").onclick = () => { gatewayKeyDraft = ""; renderGatewayKeys(); };
   $("#accountGroups").onclick = () => gatewayAccountGroupsEditor();
   gatewayUsageButton();
@@ -247,7 +248,7 @@ function renderGatewayKeys() {
     return;
   }
   const rows = [];
-  for (const k of issuedApart()) {
+  for (const k of gatewayKeys.filter((k) => !k.issuer)) {
     const row = el("div", "acc" + (k.off ? " off" : " in-use"));
     rows.push(row);
     row.dataset.key = k.id;
@@ -265,9 +266,9 @@ function renderGatewayKeys() {
   }
   if (gatewayKeyDraft !== null) list.append(gatewayKeyForm());
   else if (!gatewayKeys.length) list.append(el("div", "none", t("No gateway keys yet")));
-  box.append(list);
-  gatewayKeysArrange(list, issuedFolds(box, rows));
-  refocus();
+  box.prepend(list);
+  gatewayKeysArrange(list, rows);
+  issuedMaps(box);
   const page = gatewayKeyPage();
   if (page) box.append(page);
 }
@@ -346,93 +347,112 @@ function gatewayKeysArrange(list, rows) {
 }
 
 // AIGO fork (AGENTS-fork.md P5): AIGO issues a key for each of its members,
-// so the keys issued under a key are folded into one line of its own, below
-// the keys the user made. Opened, they are listed by name, with a search
-// once they are more than a look takes in. What is open is kept across
-// reloads, and the rows are drawn only while it is.
-const ISSUED_FIND_OVER = 9; // as an editor's accounts (acctfind.js)
-const issuedFinds = new Map(); // issuer → its search, kept over a redraw
-let issuedComposing = false, issuedOpen = new Set();
-try { issuedOpen = new Set(JSON.parse(localStorage.getItem("magpie.gwIssuedOpen") || "[]")); } catch {}
+// so the keys issued under a key are a map below the keys the user made: a
+// square for each key, the last used first, and the one picked or searched
+// for named in the line under it. A map stays in the page over a redraw, so
+// its search keeps the caret and a syllable being composed, and a square
+// keeps its place until the page reads the keys anew.
+const issuedMap = new Map(); // issuer → its map
+let issuedPlaces = []; // the keys' ids, in the order their squares are in
 
-function issuedApart() {
-  const ids = new Set(gatewayKeys.map((k) => k.id)), issued = (k) => ids.has(k.issuer);
-  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-  return [...gatewayKeys.filter((k) => !issued(k)),
-    ...gatewayKeys.filter((k) => issued(k) && issuedOpen.has(k.issuer)).sort((a, b) => byName.compare(a.name, b.name))];
-}
-
-// issuedFolds puts the issued keys' rows under their issuers' folds and
-// gives back the rows left in the list
-function issuedFolds(box, rows) {
-  const folded = new Set();
-  for (const issuer of gatewayKeys) {
-    const ids = new Set(gatewayKeys.filter((k) => k.issuer === issuer.id).map((k) => k.id)), n = ids.size;
-    if (!n) continue;
-    const [fold] = advFold({ cls: "gw-issued", inner: false, open: issuedOpen.has(issuer.id),
-      label: t("Keys issued by {name} · {n}", { name: issuer.name, n }), keep: (open) => issuedToggle(issuer.id, open) });
-    fold.dataset.issuer = issuer.id;
-    box.append(fold);
-    if (!fold.open) continue;
-    const list = el("div", "accts gw-keys"), none = el("div", "none", t("No matches."));
-    if (n > ISSUED_FIND_OVER) list.append(issuedFind(issuer.id));
-    for (const r of rows) {
-      if (!ids.has(r.dataset.key)) continue;
-      folded.add(r);
-      list.append(r);
-    }
-    list.append(none);
-    fold.append(list);
-    issuedNarrow(list);
+function issuedMaps(box) {
+  const at = new Map(issuedPlaces.map((id, i) => [id, i])), place = (k) => at.get(k.id) ?? Infinity;
+  const used = (k) => +new Date(k.spend?.last || 0);
+  const issued = gatewayKeys.filter((k) => k.issuer).sort((a, b) => place(a) - place(b) || used(b) - used(a));
+  issuedPlaces = issued.map((k) => k.id);
+  const issuers = gatewayKeys.filter((k) => issued.some((i) => i.issuer === k.id));
+  for (const [id, m] of issuedMap) if (!issuers.some((k) => k.id === id)) m.box.remove(), issuedMap.delete(id);
+  for (const k of issuers) {
+    if (!issuedMap.has(k.id)) issuedMap.set(k.id, issuedMapNew());
+    const m = issuedMap.get(k.id);
+    if (m.box.parentNode !== box) box.append(m.box);
+    m.show(k, issued.filter((i) => i.issuer === k.id));
   }
-  return rows.filter((r) => !folded.has(r));
 }
 
-function issuedToggle(id, open) {
-  if (open === issuedOpen.has(id)) return; // a fold drawn open says so too
-  if (open) issuedOpen.add(id);
-  else issuedOpen.delete(id), issuedFinds.delete(id);
-  try { localStorage.setItem("magpie.gwIssuedOpen", JSON.stringify([...issuedOpen])); } catch {}
-  renderGatewayKeys();
+// issuedWho: whose key it is, of the name AIGO gives it, "aigo:<email>:<digest>"
+const issuedWho = (k) => k.name.replace(/^aigo:(.+):[0-9a-f]{12}$/, "$1");
+
+const ISSUED_LOOKS = { now: "Used in the last hour", half: "Used in the last 12 hours", old: "Used earlier or not yet", x: "Can't be used" };
+function issuedLook(k, issuer) {
+  if (issuer.off || k.off || keyUsed(k).some((u) => u.spent)) return "x";
+  const hours = (Date.now() - new Date(k.spend?.last || 0)) / 36e5;
+  return hours < 1 ? "now" : hours < 12 ? "half" : "old";
 }
 
-function issuedFind(id) {
-  const bar = el("div", "login-pick-bar login-pick-find");
-  if (!issuedFinds.has(id)) {
-    const q = input("", t("Search keys"), "search");
-    q.setAttribute("aria-label", t("Search keys"));
-    q.oninput = () => issuedNarrow(q.closest(".accts"));
-    q.addEventListener("compositionstart", () => { issuedComposing = true; });
-    q.addEventListener("compositionend", () => { issuedComposing = false; gatewayKeysArranged(); });
-    issuedFinds.set(id, q);
-  }
-  bar.append(issuedFinds.get(id));
-  return bar;
+function issuedSaid(k, issuer) {
+  const { last, today } = k.spend || {};
+  return [
+    issuer.off || k.off ? t("Off") : keyUsed(k).some((u) => u.spent) && t("Spent"),
+    last ? t("Used {when}", { when: ago(last) }) : t("Not used yet"),
+    !gatewayUsageHidden && today?.calls && t("Today") + " " + (fmtCost(today) || t("{n} tokens", { n: fmtN(today.tokens) })),
+    k.expires && t("until {when}", { when: stamp(k.expires) }),
+  ].filter(Boolean).join(" · ");
 }
 
-function issuedNarrow(list) {
-  const words = (list.querySelector('input[type="search"]')?.value || "").trim().toLowerCase().split(/\s+/);
-  let first = true;
-  for (const r of list.querySelectorAll(".acc[data-key]")) {
-    const k = gatewayKeys.find((x) => x.id === r.dataset.key), text = (k.name + " " + k.masked).toLowerCase();
-    r.hidden = !words.every((w) => text.includes(w));
-    r.classList.toggle("acct-first", !r.hidden && first);
-    if (!r.hidden) first = false;
-  }
-  list.querySelector(":scope > .none").hidden = !first;
-}
-
-// issuedFocus: a redraw keeps the keyboard on the search or the fold it is on
-function issuedFocus() {
-  const was = document.activeElement, fold = was?.closest?.(".gw-issued");
-  if (!fold) return () => {};
-  const find = was.type === "search", { selectionStart, selectionEnd } = was;
-  return () => {
-    const now = find ? was : was.matches("summary") && $(`#gatewayKeys .gw-issued[data-issuer="${CSS.escape(fold.dataset.issuer)}"] > summary`);
-    if (!now?.isConnected) return;
-    now.focus({ preventScroll: true });
-    if (find) now.setSelectionRange(selectionStart, selectionEnd);
+function issuedMapNew() {
+  const box = el("section", "gw-issued"), head = el("div", "row-head"), label = el("span", "label"), find = input("", "", "search");
+  const card = el("div", "accts"), grid = el("div", "gw-map"), line = el("div", "acc"), legend = el("div", "gw-map-key");
+  const squares = new Map(); // key → its square
+  let issuer, keys = [], pick = "";
+  const says = (k) => (issuedWho(k) + " " + k.masked.split("…").pop()).toLowerCase();
+  const typed = () => find.value.trim().toLowerCase();
+  const hit = (k) => typed().split(/\s+/).every((w) => says(k).includes(w));
+  const square = (id) => {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.key = id;
+    b.setAttribute("role", "option");
+    b.onclick = () => {
+      if (b.classList.contains("dim")) find.value = "";
+      pick = id;
+      draw();
+    };
+    squares.set(id, b);
+    return b;
   };
+  const draw = () => {
+    const picked = keys.find((k) => k.id === pick);
+    for (const [id, b] of squares) if (!keys.some((k) => k.id === id)) b.remove(), squares.delete(id);
+    keys.forEach((k, i) => {
+      const b = squares.get(k.id) || square(k.id), look = issuedLook(k, issuer);
+      b.className = "gw-sq " + look + (hit(k) ? "" : " dim");
+      b.title = issuedWho(k) + " · " + t(ISSUED_LOOKS[look]);
+      b.setAttribute("aria-label", b.title);
+      b.setAttribute("aria-selected", String(k === picked));
+      b.tabIndex = k === (picked || keys[0]) ? 0 : -1;
+      if (grid.children[i] !== b) grid.insertBefore(b, grid.children[i] || null);
+    });
+    label.textContent = t("Keys issued by {name} · {n}", { name: issuer.name, n: keys.length });
+    grid.setAttribute("aria-label", label.textContent);
+    find.placeholder = t("Search keys");
+    find.setAttribute("aria-label", find.placeholder);
+    if (picked) line.replaceChildren(el("i", "gw-sq " + issuedLook(picked, issuer)), el("span", "n own-name", issuedWho(picked)), el("span", "grow"), el("span", "gw-map-said", issuedSaid(picked, issuer)));
+    else line.replaceChildren(el("span", "gw-map-said", t(typed() ? "No matches." : "Pick a square to see whose key it is")));
+    legend.replaceChildren(...Object.entries(ISSUED_LOOKS).map(([look, text]) => {
+      const x = el("span");
+      x.append(el("i", "gw-sq " + look), t(text));
+      return x;
+    }));
+  };
+  find.oninput = () => {
+    const found = keys.filter(hit);
+    pick = typed() ? (found.find((k) => says(k).startsWith(typed())) || found[0])?.id || "" : pick;
+    draw();
+  };
+  grid.setAttribute("role", "listbox");
+  grid.onkeydown = (e) => {
+    const all = [...grid.children], i = all.indexOf(e.target), row = all.filter((b) => b.offsetTop === all[0].offsetTop).length;
+    const to = all[{ ArrowLeft: i - 1, ArrowRight: i + 1, ArrowUp: i - row, ArrowDown: i + row, Home: 0, End: all.length - 1 }[e.key]];
+    if (!to) return;
+    e.preventDefault(); e.stopPropagation();
+    to.click();
+    to.focus();
+  };
+  head.append(label, el("span", "grow"), find);
+  card.append(grid, line);
+  box.append(head, card, legend);
+  return { box, show: (by, ks) => { issuer = by; keys = ks; draw(); } };
 }
 
 // the key page (the gateway's /me): where a key's holder, with their key

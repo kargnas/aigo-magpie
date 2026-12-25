@@ -3370,8 +3370,22 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .gw-keys .gw-key-more { flex: none; color: var(--muted); }
 /* the account groups a key's accounts may name (LeiWang_2000 on X) */
 .editor.acct-groups { grid-template-columns: minmax(0, 1fr); }
-/* the keys issued under a key, folded below the list (AIGO fork, P5) */
-.gw-issued > .gw-keys { margin-top: 6px; }
+/* the keys issued under a key, a map below the list (AIGO fork, P5) */
+.gw-issued .row-head { gap: 10px; height: 27px; }
+.gw-issued .label { text-transform: none; }
+.gw-issued input[type="search"] { flex: 0 1 200px; min-width: 0; height: 27px; padding: 0 9px; font-size: 12.5px; }
+.gw-map { display: grid; grid-template-columns: repeat(auto-fill, 20px); gap: 5px; padding: 12px; border-bottom: 1px solid var(--line-2); }
+.gw-sq { display: grid; place-items: center; flex: none; width: 20px; height: 20px; padding: 0; border-radius: 5px; background: var(--pill); box-shadow: inset 0 0 0 1px var(--line); }
+.gw-sq.now { background: var(--fg-2); box-shadow: none; }
+.gw-sq.half { background: color-mix(in srgb, var(--faint) 45%, var(--card)); box-shadow: none; }
+.gw-sq.x::before { content: ""; width: 60%; height: 60%; background: var(--red); -webkit-mask: var(--x-mark) center / contain no-repeat; mask: var(--x-mark) center / contain no-repeat; }
+.gw-sq.dim { opacity: .28; }
+.gw-sq[aria-selected="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+i.gw-sq { width: 11px; height: 11px; border-radius: 3px; }
+.gw-issued .acc { flex-wrap: wrap; row-gap: 2px; }
+.gw-map-said { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.gw-map-key { display: flex; flex-wrap: wrap; gap: 3px 14px; margin: 6px 2px 0; font-size: 11px; color: var(--muted); }
+.gw-map-key > span { display: inline-flex; align-items: center; gap: 5px; }
 .acct-groups .agp-list { margin: 10px 0; }
 .acct-groups .agp-row + .agp-row { border-top: 1px solid var(--line-2); }
 .acct-groups .agp-name { flex: 1 1 8em; min-width: 0; height: 26px; }

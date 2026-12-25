@@ -5,7 +5,7 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`)
-- **Latest fork release tag**: `v0.1.7042-aigo.6`
+- **Latest fork release tag**: `v0.1.7042-aigo.8`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -69,17 +69,19 @@ These rules apply to every screen this fork adds or changes.
   - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestFeed' ./internal/usage/` → `ok github.com/yetone/magpie/internal/usage`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
-### P5 — Issued Keys Folded under Their Issuer on the Gateway Page
-- **Purpose & retention**: AIGO issues one gateway key per member under `aigo-issuer`, so the Gateway page listed as many keys as there are members among the few the admin made. The issued keys of a key are now one line below the list, closed by default. Opened, they are listed by name with a search over 9 keys. Connect's key picker offers no issued key. Drop once upstream folds or filters issued keys.
+### P5 — Issued Keys as a Map on the Gateway Page
+- **Purpose & retention**: AIGO issues one gateway key per member under `aigo-issuer`, so the Gateway page listed as many keys as there are members among the few the admin made. The issued keys of a key are now a map below the list: a square for each key, the last used first, darker the later it was used, and crossed when it can't be used (it or its issuer is off, or its limit is spent). A square picked by a click, the arrow keys or the search is named in the line under the map, by the email in the name that AIGO gives it. The line only tells: an issued key is replaced by itself, so the page has no action for one. Connect's key picker offers no issued key. Drop once upstream groups or filters issued keys.
 - **Entrypoints & implementation**:
-  - `internal/gui/assets/plugins/gateway/keys.js` (`issuedApart`, `issuedFolds`, `issuedToggle`, `issuedFind`, `issuedNarrow`, `issuedFocus`, called from `renderGatewayKeys`; `gatewayKeysArrange` sends the place in the whole order, since the list leaves the issued keys out)
+  - `internal/gui/assets/plugins/gateway/keys.js` (`issuedMaps`, `issuedMapNew`, `issuedWho`, `issuedLook`, `issuedSaid`, called from `renderGatewayKeys`, which leaves a map in the page over a redraw; `gatewayKeysArrange` sends the place in the whole order, since the list leaves the issued keys out)
   - `internal/gui/assets/plugins/gateway/client.js` (`renderConnect` leaves out keys with an `issuer`)
-  - `internal/gui/assets/app.css` (`.gw-issued`), `internal/gui/assets/i18n.js` (`"Keys issued by {name} · {n}"`)
-  - Tests: `internal/gui/tests/aigo-issued-keys.test.cjs`, `internal/gui/aigo_issued_keys_embed_test.go`
+  - `internal/budget/budget.go` (`Spending.Last`, the time of a key's latest call, from the pass over the ledger that counts its spending)
+  - `internal/gui/assets/app.css` (`.gw-issued`, `.gw-map*`, `.gw-sq`), `internal/gui/assets/i18n.js` (the heading, the hint and the four looks)
+  - Tests: `internal/gui/tests/aigo-issued-keys.test.cjs`, `internal/gui/aigo_issued_keys_embed_test.go`, `internal/budget/aigo_last_used_test.go`
 - **Upstream search (2026-12-25)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `issued keys list fold`, `issued key gateway page`, `gateway keys search` and `collapse gateway keys` (0 each).
 - **Verify**:
   - `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/aigo-issued-keys.test.cjs`
-  - `go test -tags nogui -count=1 -run TestAIGOIssuedKeysFoldEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+  - `go test -tags nogui -count=1 -run TestAIGOIssuedKeysMapEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+  - `go test -tags nogui -count=1 -run TestAIGOKeyLastUsed ./internal/budget` → `ok github.com/yetone/magpie/internal/budget`
 
 ## Sync History
 
