@@ -1,14 +1,15 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // AIGO fork (AGENTS-fork.md, "The AIGO Mark"): each thing this fork adds for
 // AIGO has the AIGO logo beside it, and the logo pointed at or focused says why
-// the thing is there and what its logic does. ARTIFACT_DIR keeps screenshots.
+// the thing is there, what its logic does and what magpie does without it.
+// ARTIFACT_DIR keeps screenshots.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 
-const LEAD = { en: ["Added for AIGO", "Why: ", "What it does: "], ko: ["AIGO를 위해 추가한 기능", "이유: ", "하는 일: "] };
+const LEAD = { en: ["Added for AIGO", "Why: ", "What it does: ", "Without it: "], ko: ["AIGO를 위해 추가한 기능", "이유: ", "하는 일: ", "이 기능이 없으면: "] };
 const issued = { id: "issued-1", name: "aigo:member-1@example.test:0123456789ab", masked: "sk-magpie-key-…000001", issuer: "issuer" };
 const keys = [{ id: "issuer", name: "Issuer", masked: "…0001", issues: true }, issued, { id: "laptop", name: "Laptop", masked: "…0002" }];
 const settings = (lang) => ({
@@ -17,10 +18,10 @@ const settings = (lang) => ({
   proxies: [{ id: "px1", name: "Office", url: "http://10.0.0.1:8080" }], fx: { rate: 7.2, at: new Date().toISOString(), stale: false },
 });
 
-async function open(t, engine, lang, view, behindAIGO = true) {
+async function open(t, engine, lang, view, { behindAIGO = true, height = 900 } = {}) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
-  const page = await (await browser.newContext({ viewport: { width: 1100, height: 900 }, reducedMotion: "reduce" })).newPage();
+  const page = await (await browser.newContext({ viewport: { width: 1100, height }, reducedMotion: "reduce" })).newPage();
   page.setDefaultTimeout(8000);
   page.setDefaultNavigationTimeout(60000);
   const errors = [];
@@ -46,7 +47,7 @@ async function says(page, mark, lang, shot) {
   await mark.hover();
   await tip.waitFor();
   const lines = await tip.locator("p").allTextContents();
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 4);
   LEAD[lang].forEach((lead, i) => assert.ok(lines[i].startsWith(lead), `${lines[i]} starts with ${lead}`));
   assert.ok(lines[1].length > 60 && lines[2].length > 60, "a reason and the logic, not a label");
   assert.equal(await mark.getAttribute("aria-label"), lines.join("\n"));
@@ -97,12 +98,43 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.locator(".aigo-tip").waitFor({ state: "detached" });
   });
 
+  test(`${engine}: a key that reaches a logo out of sight shows its words, and they stay as it scrolls in`, async (t) => {
+    const page = await open(t, engine, "en", "settings&tab=network", { height: 260 });
+    const mark = page.locator("#setPage-network .row-head .aigo-mark");
+    await mark.waitFor();
+    assert.ok((await mark.boundingBox()).y > 260, "the logo starts below the window");
+    await mark.evaluate((m) => m.focus());
+    await page.waitForFunction(() => document.activeElement.getBoundingClientRect().bottom <= innerHeight);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const [tip, b] = [await page.locator(".aigo-tip").boundingBox(), await mark.boundingBox()];
+    assert.ok(tip && tip.x <= b.x + b.width && tip.x + tip.width >= b.x, "the words are at the logo");
+  });
+
+  test(`${engine}: a click on the logo keeps an address typed beside it, saved as the row is left`, async (t) => {
+    const page = await open(t, engine, "en", "settings&tab=network");
+    const saved = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().endsWith("/api/settings") && saved.push(r.postDataJSON()));
+    const row = page.locator("#proxySegs");
+    await row.getByRole("button", { name: "Custom", exact: true }).click();
+    const field = row.locator("input.proxy").first();
+    await field.fill("http://10.9.8.7:8080");
+    await row.locator(".aigo-mark").click();
+    assert.ok(await field.evaluate((i) => i === document.activeElement), "the field keeps the focus");
+    await page.mouse.click(700, 880);
+    await page.waitForFunction(() => document.activeElement?.tagName !== "INPUT");
+    for (let i = 0; i < 50 && !saved.length; i++) await page.waitForTimeout(50);
+    assert.equal(saved.length, 1);
+    assert.match(JSON.stringify(saved[0]), /10\.9\.8\.7:8080/);
+  });
+
   test(`${engine}: magpie on its own has no picker and no logo at a proxy field`, async (t) => {
-    const page = await open(t, engine, "en", "settings&tab=network", false);
+    const page = await open(t, engine, "en", "settings&tab=network", { behindAIGO: false });
+    // the page's own question first, so the next answer is the form's
+    await page.waitForLoadState("networkidle");
     const asked = page.waitForResponse((r) => r.url().includes("/__aigo/"));
     await page.locator("#proxiesList .proxy-add button").first().click();
-    await asked;
-    await page.locator(".proxy-form input").first().waitFor();
+    await (await asked).finished();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(await page.locator(".proxy-form .aigo-mark, .proxy-form .aigo-proxy-pick").count(), 0);
   });
 }

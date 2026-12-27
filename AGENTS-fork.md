@@ -46,7 +46,8 @@ For a thing that people look at, this list decides and not the one above. A list
 **A feature that is added to Magpie for AIGO always says so on the screen.** A small AIGO logo stands at the setting of the feature. When the pointer rests on the logo, a text tells the reader openly:
 
 - **Why it is there**: what AIGO needs that Magpie did not do.
-- **What its logic does**: when it runs, what it reads, changes and sends, and what Magpie would do without it.
+- **What its logic does**: when it runs, and what it reads, changes and sends.
+- **What Magpie does without it.**
 
 Rules of the mark:
 
@@ -60,7 +61,7 @@ Rules of the mark:
 - **Verify** the logos with each patch that has one:
   - `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/aigo-mark.test.cjs`
   - `go test -tags nogui -count=1 -run TestAIGOMarkEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
-  - `node --test internal/gui/tests/i18n-keys.test.cjs` finds a text that a language lacks.
+  - `node --test internal/gui/tests/i18n-keys.test.cjs` finds a text without a translation. `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/gui-{zh-tw,ja,de,ko}.test.cjs` finds one that a language lacks.
 
 ### The Shape of a Patch
 
