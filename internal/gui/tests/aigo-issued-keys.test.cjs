@@ -158,6 +158,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.keyboard.press("Alt+ArrowUp");
     await page.waitForFunction(() => document.querySelector("#gatewayKeys .acc[data-key]").dataset.key === "laptop");
     await page.waitForFunction(() => document.querySelector("#status")?.classList.contains("ok"));
+    await page.evaluate(() => { document.querySelector("#status").className = "status"; });
     await page.keyboard.press("Alt+ArrowDown");
     await page.waitForFunction(() => document.querySelector("#gatewayKeys .acc[data-key]").dataset.key === "issuer");
     assert.deepEqual(await own(), ["issuer", "laptop", "work"]);
