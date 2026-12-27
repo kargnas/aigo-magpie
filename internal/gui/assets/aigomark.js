@@ -6,7 +6,7 @@ const SAID = {
   // P2, beside each AIGO button of a proxy field
   picker: () => [
     t("AIGO knows the egress proxies on its server, and each account can go out through its own. magpie has no list of them."),
-    t("A click has AIGO test its proxies and lists the exit address and latency of each. The one you pick goes into the address field. In magpie's own proxy settings it is also saved and used at once. The button is there only when AIGO serves this page."),
+    t("A click has AIGO test its proxies and lists the exit address and latency of each. The one you pick goes into the address field. In the top four rows of Settings › Network and sharing it is also saved and used at once. In a form it waits until you save. The button is there only when AIGO serves this page."),
     t("You type the address of each proxy."),
   ],
   // P2's import and P3, at Settings › Network › Proxies
