@@ -156,6 +156,7 @@ window.renderSavedProxies = function (s) {
   showing = networkShown();
   const rows = new Map();
   const box = $("#proxiesList");
+  import("./aigomark.js").then(() => window.aigoMarkAt(box.previousElementSibling.firstElementChild, "proxies"), () => {});
   box.replaceChildren();
   const done = (ns, id) => {
     prefs = ns;
