@@ -1,5 +1,11 @@
 # Notes for coding agents
 
+## This fork
+
+This is AIGO's fork of magpie. Before any change, read
+[AGENTS-fork.md](AGENTS-fork.md): what may change here, what belongs in AIGO
+instead, and the patches to keep. It wins over the rest of this page.
+
 ## Subsystem design and review
 
 Before changing a documented subsystem, read its
