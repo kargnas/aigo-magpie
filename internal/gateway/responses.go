@@ -414,6 +414,7 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 		// sysModes: those lifted into the system prompt (latestModeInSystem)
 		var mode string
 		var sysModes []string
+		var system growing
 		var rawItems []json.RawMessage // decoded only for native standalone outputs and sealed reasoning
 		for i, it := range items {
 			if it.Role == "assistant" || strings.HasPrefix(it.Type, "function_call") || strings.HasPrefix(it.Type, "custom_tool_call") || strings.HasPrefix(it.Type, "tool_search") || it.Type == "reasoning" {
@@ -470,10 +471,7 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				}
 				if it.Role == "system" || it.Role == "developer" {
 					if t := text(parts); t != "" {
-						if r.System != "" {
-							r.System += "\n\n"
-						}
-						r.System += t
+						r.System = system.add(r.System, "\n\n", t)
 					}
 					continue
 				}
@@ -581,10 +579,20 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 	}
 	r.Messages = mergeTurns(r.Messages)
 	sent := len(q.Tools)
+	var offered map[string]bool // the names in r.Tools, from the first tool found on
 	offer := func(i int, t Tool, ns nsTool) {
 		// a tool searched for twice, or sent as well, is offered once
-		if i >= sent && slices.ContainsFunc(r.Tools, func(o Tool) bool { return o.Name == t.Name }) {
-			return
+		if i >= sent {
+			if offered == nil {
+				offered = make(map[string]bool, len(r.Tools)+len(found))
+				for _, o := range r.Tools {
+					offered[o.Name] = true
+				}
+			}
+			if offered[t.Name] {
+				return
+			}
+			offered[t.Name] = true
 		}
 		if ns != (nsTool{}) {
 			if r.Namespaced == nil {
@@ -1245,15 +1253,19 @@ func mergeTurns(msgs []Message) []Message {
 			continue
 		}
 		parts := make([]Part, 0, n)
+		// answered: a message of the run so far holds a result. Kept, not
+		// looked for in the parts before each message: 48,000 messages in a
+		// row, 3.9 MB, held a core for 12 to 27 seconds
+		answered := false
 		for k, m := range msgs[i:j] {
 			at := len(parts)
 			parts = append(parts, m.Parts...)
+			results := slices.ContainsFunc(m.Parts, isResult)
 			if k > 0 && m.Role == "user" && len(m.Parts) > 0 {
 				parts[at].starts = true
-				if !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(parts[:at], isResult) {
-					parts[at].opens = true
-				}
+				parts[at].opens = parts[at].opens || answered && !results
 			}
+			answered = answered || results
 		}
 		out = append(out, Message{Role: msgs[i].Role, Parts: parts})
 		i = j
@@ -1287,6 +1299,7 @@ func responseInstructions(r *Request) *Request {
 	out.Messages = nil
 	replied = false
 	block := 0 // the system text blocks before the first reply told so far
+	var system growing
 	for _, m := range r.Messages {
 		replied = replied || turnReplies(m)
 		if m.Role == "system" || m.Role == "developer" {
@@ -1297,10 +1310,7 @@ func responseInstructions(r *Request) *Request {
 					if plan.left() {
 						t = plan.text(m.Parts, &block)
 					}
-					if out.System != "" {
-						out.System += "\n\n"
-					}
-					out.System += t
+					out.System = system.add(out.System, "\n\n", t)
 				}
 			}
 			continue
@@ -1723,6 +1733,10 @@ func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 		!bodyHas(body, `_output"`) {
 		return body, false
 	}
+	talk, held := knownTalkIn(body, "input")
+	if held && !required && talk.textGiven() {
+		return body, false
+	}
 	var q map[string]json.RawMessage
 	if decodeJSONView(body, &q) != nil {
 		return body, false
@@ -1734,59 +1748,10 @@ func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 	changed := false
 	kinds := make([]stepKind, len(items))
 	for i, raw := range items {
-		if !required {
-			// only a reasoning item can change, and kinds are read for a
-			// required step alone: its type is read first, so no message's
-			// texts are decoded (copied) only to be passed over. A type
-			// that isn't a string fails both decodes
-			var t struct {
-				Type string `json:"type"`
-			}
-			if decodePart(raw, &t, shareRaw) != nil || t.Type != "reasoning" {
-				continue
-			}
-		}
-		var it struct {
-			Type    string  `json:"type"`
-			Role    string  `json:"role"`
-			Summary []rText `json:"summary"`
-			Content []rText `json:"content"`
-			Enc     string  `json:"encrypted_content"`
-		}
-		if decodePart(raw, &it, shareRaw) != nil {
-			continue
-		}
-		kinds[i] = stepKindOf(it.Type, it.Role)
-		if it.Type != "reasoning" ||
-			slices.ContainsFunc(it.Content, func(c rText) bool { return c.Type == "reasoning_text" && c.Text != "" }) {
-			continue
-		}
-		// the offer stops at an item that rides a seal: it replays to the
-		// upstream that sealed it as it came (#1445), and a summary beside
-		// a seal is no text of the conversation's own
-		if !required && it.Enc != "" {
-			continue
-		}
-		var b strings.Builder
-		for _, s := range it.Summary {
-			b.WriteString(s.Text)
-		}
-		if b.Len() == 0 {
-			if !required {
-				// an item with no text to give goes as it came: no
-				// placeholder is put in for an upstream that reads what
-				// it is given without refusing its absence
-				continue
-			}
-			b.WriteString(noReasoning)
-		}
-		var m map[string]json.RawMessage
-		if decodeJSONView(raw, &m) != nil {
-			continue
-		}
-		m["content"], _ = json.Marshal([]map[string]string{{"type": "reasoning_text", "text": b.String()}})
-		if nb, err := marshalJSON(m); err == nil {
-			items[i], changed = nb, true
+		if nb, kind, given := withItemText(raw, required); given {
+			items[i], kinds[i], changed = nb, kind, true
+		} else {
+			kinds[i] = kind
 		}
 	}
 	if required {
@@ -1799,6 +1764,9 @@ func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 		}
 	}
 	if !changed {
+		if held && !required {
+			talk.goneOver(&talk.known.texted, talk.first)
+		}
 		return body, false
 	}
 	q["input"], _ = marshalJSON(items)
@@ -1807,6 +1775,64 @@ func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 		return body, false
 	}
 	return nb, placed
+}
+
+// withItemText is an item of an input with the text withReasoningText gives
+// it, when it gives it one, and, for a required step, what kind it is.
+func withItemText(raw json.RawMessage, required bool) (_ json.RawMessage, kind stepKind, given bool) {
+	if !required {
+		// only a reasoning item can change, and kinds are read for a
+		// required step alone: its type is read first, so no message's
+		// texts are decoded (copied) only to be passed over. A type
+		// that isn't a string fails both decodes
+		var t struct {
+			Type string `json:"type"`
+		}
+		if decodePart(raw, &t, shareRaw) != nil || t.Type != "reasoning" {
+			return nil, kind, false
+		}
+	}
+	var it struct {
+		Type    string  `json:"type"`
+		Role    string  `json:"role"`
+		Summary []rText `json:"summary"`
+		Content []rText `json:"content"`
+		Enc     string  `json:"encrypted_content"`
+	}
+	if decodePart(raw, &it, shareRaw) != nil {
+		return nil, kind, false
+	}
+	kind = stepKindOf(it.Type, it.Role)
+	if it.Type != "reasoning" ||
+		slices.ContainsFunc(it.Content, func(c rText) bool { return c.Type == "reasoning_text" && c.Text != "" }) {
+		return nil, kind, false
+	}
+	// the offer stops at an item that rides a seal: it replays to the
+	// upstream that sealed it as it came (#1445), and a summary beside
+	// a seal is no text of the conversation's own
+	if !required && it.Enc != "" {
+		return nil, kind, false
+	}
+	var b strings.Builder
+	for _, s := range it.Summary {
+		b.WriteString(s.Text)
+	}
+	if b.Len() == 0 {
+		if !required {
+			// an item with no text to give goes as it came: no
+			// placeholder is put in for an upstream that reads what
+			// it is given without refusing its absence
+			return nil, kind, false
+		}
+		b.WriteString(noReasoning)
+	}
+	var m map[string]json.RawMessage
+	if decodeJSONView(raw, &m) != nil {
+		return nil, kind, false
+	}
+	m["content"], _ = json.Marshal([]map[string]string{{"type": "reasoning_text", "text": b.String()}})
+	nb, err := marshalJSON(m)
+	return nb, kind, err == nil
 }
 
 // stepKind is what a Responses input item is to a step of the model's: its
@@ -2286,25 +2312,37 @@ type rUsage struct {
 	// MagpieDeferred: earlier calls of the turn, booked with this reply
 	// and told apart from input_tokens as billable usage that never counts
 	// toward context size (#9584)
-	MagpieDeferred *struct {
-		InputTokens      int `json:"input_tokens"`
-		OutputTokens     int `json:"output_tokens"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens"`
-	} `json:"magpie_deferred,omitempty"`
+	MagpieDeferred *rCounts `json:"magpie_deferred,omitempty"`
+	// MagpieEstimated and MagpieCacheUnknown: as cUsage's. No plugin
+	// answers in Responses: another magpie says them (usage_marks.go)
+	MagpieEstimated    *rCounts `json:"magpie_estimated,omitempty"`
+	MagpieCacheUnknown bool     `json:"magpie_cache_unknown"`
+}
+
+// rCounts is cCounts in Responses' names.
+type rCounts struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+// usage is c as magpie counts, nil when it counts nothing.
+func (c *rCounts) usage() *Usage {
+	if c == nil {
+		return nil
+	}
+	return (&cCounts{PromptTokens: c.InputTokens, CompletionTokens: c.OutputTokens,
+		CachedTokens: c.CachedTokens, CacheWriteTokens: c.CacheWriteTokens}).usage()
 }
 
 // usage: input_tokens is the whole prompt, what was read from the cache and
 // what was written to it among it.
 func (u rUsage) usage() Usage {
 	d := u.InputTokensDetails
-	out := Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
-		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}
-	if md := u.MagpieDeferred; md != nil && md.InputTokens+md.OutputTokens > 0 {
-		out.Deferred = &Usage{Input: max(md.InputTokens-md.CachedTokens-md.CacheWriteTokens, 0), Output: md.OutputTokens,
-			CacheRead: md.CachedTokens, CacheWrite: md.CacheWriteTokens}
-	}
-	return out
+	return Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
+		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota),
+		Deferred: u.MagpieDeferred.usage(), Estimated: u.MagpieEstimated.usage(), cacheUnknown: u.MagpieCacheUnknown}
 }
 
 func (u Usage) responses() map[string]any {
@@ -2315,6 +2353,15 @@ func (u Usage) responses() map[string]any {
 	if d := u.Deferred; d != nil && d.prompt()+d.Output > 0 {
 		out["magpie_deferred"] = map[string]any{"input_tokens": d.prompt(), "output_tokens": d.Output,
 			"cached_tokens": d.CacheRead, "cache_write_tokens": d.CacheWrite}
+	}
+	if u.marked {
+		if e := u.Estimated.chatCounts(); e != nil {
+			out["magpie_estimated"] = &rCounts{InputTokens: e.PromptTokens, OutputTokens: e.CompletionTokens,
+				CachedTokens: e.CachedTokens, CacheWriteTokens: e.CacheWriteTokens}
+		}
+		if u.cacheUnknown {
+			out["magpie_cache_unknown"] = true
+		}
 	}
 	return out
 }
@@ -2336,12 +2383,17 @@ type responsesDecoder struct {
 	calling bool            // a function call is open
 	sent    strings.Builder // the open call's argument deltas given so far
 	held    string          // its deltas since they made whole JSON, not given yet
+	holds   growing         // where held is joined
 	whole   jsonWhole       // where its deltas stand in their JSON
 	full    string          // the open call's arguments as its done events give them
 	// waiting are the calls added but not given yet, in the order added;
 	// giving, while it lasts, is the call whose lines are being given
-	waiting []*rCall
+	waiting openList[*rCall]
 	giving  *rCall
+	// ready are those of them whose items ended while another was open,
+	// and waited is how many calls have waited
+	ready  []*rCall
+	waited int
 	// addedID is the id each reasoning item went out added by, by its
 	// output_index: an upstream whose ids change per event (Copilot's)
 	// does the same item done by another (#2974)
@@ -2351,7 +2403,7 @@ type responsesDecoder struct {
 	thought bool
 	// customs are the custom_tool_calls streaming, read as function calls
 	// (asFunctionCall)
-	customs []*customCall
+	customs openList[*customCall]
 	// given are the calls given the client, by "id:"+item id and
 	// "call:"+call_id: a call whose item is done with none of its events
 	// before is given then, once
@@ -2387,8 +2439,18 @@ type rCall struct {
 	index  int      // the output_index its events name
 	lines  []string // its added, argument and item done lines
 	ended  bool     // its output_item.done came
-	listed bool     // the reply's last event lists it (waitingAs)
+	listed bool     // the reply's last event lists it (giveListed)
 	name   string   // the first name an event gave it; it waits for one
+	nth    int      // which of the reply's waiting calls it is
+	inOpen
+}
+
+func (c *rCall) keys() [3]foundBy {
+	k := [3]foundBy{keyOfPlace(int64(c.index))}
+	if c.itemID != "" {
+		k[1] = keyOfID(c.itemID)
+	}
+	return k
 }
 
 // waitingCall is the call waiting whose item an event names, by item_id
@@ -2399,21 +2461,15 @@ type rCall struct {
 // one as before, so a stream whose events name nothing still reads.
 func (d *responsesDecoder) waitingCall(itemID string, index *int) *rCall {
 	if itemID != "" {
-		for _, c := range d.waiting {
-			if c.itemID == itemID {
-				return c
-			}
+		if c := d.waiting.find(keyOfID(itemID)); c != nil {
+			return c
 		}
 	}
 	if index != nil {
-		for _, c := range d.waiting {
-			if c.index == *index {
-				return c
-			}
-		}
+		return d.waiting.find(keyOfPlace(int64(*index)))
 	}
-	if itemID == "" && index == nil && !d.calling && len(d.waiting) > 0 {
-		return d.waiting[0]
+	if itemID == "" && !d.calling {
+		return d.waiting.first()
 	}
 	return nil
 }
@@ -2423,7 +2479,7 @@ func (d *responsesDecoder) waitingCall(itemID string, index *int) *rCall {
 // done is then the open one, the rest of its arguments going on as they
 // come.
 func (d *responsesDecoder) give(c *rCall, emit func(Event)) error {
-	d.waiting = slices.DeleteFunc(d.waiting, func(w *rCall) bool { return w == c })
+	d.waiting.drop(c)
 	d.giving = c
 	defer func() { d.giving = nil }()
 	for _, line := range c.lines {
@@ -2438,15 +2494,22 @@ func (d *responsesDecoder) give(c *rCall, emit func(Event)) error {
 // one when the reply ends, else those whose items did while another call
 // was open.
 func (d *responsesDecoder) giveWaiting(all bool, emit func(Event)) error {
-	calls := slices.Clone(d.waiting)
-	slices.SortStableFunc(calls, func(a, b *rCall) int { return cmp.Compare(a.index, b.index) })
+	calls := d.ready
+	if all {
+		calls = d.waiting.all()
+	}
+	slices.SortFunc(calls, func(a, b *rCall) int {
+		return cmp.Or(cmp.Compare(a.index, b.index), cmp.Compare(a.nth, b.nth))
+	})
 	for _, c := range calls {
-		if all || c.ended {
-			if err := d.give(c, emit); err != nil {
-				return err
-			}
+		if c.gone {
+			continue // given as the rest of its arguments came
+		}
+		if err := d.give(c, emit); err != nil {
+			return err
 		}
 	}
+	d.ready = nil
 	if all {
 		d.endCall(emit) // the last one given may still be open
 	}
@@ -2457,7 +2520,7 @@ func (d *responsesDecoder) giveWaiting(all bool, emit func(Event)) error {
 // it the deltas are whole JSON, which the done events may yet replace.
 func (d *responsesDecoder) argsDelta(delta string, emit func(Event)) {
 	if d.whole.feed(delta) {
-		d.held += delta
+		d.held = d.holds.add(d.held, "", delta)
 		return
 	}
 	text := d.held + delta
@@ -2555,9 +2618,12 @@ func pickArgs(streamed, done string) string {
 }
 
 func (d *responsesDecoder) decode(data string, emit func(Event)) error {
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
 	lines, ok := d.asFunctionCall(data)
 	if !ok {
-		return d.decodeEvent(data, emit)
+		return d.decodeWhole(data, emit)
 	}
 	for _, line := range lines {
 		if err := d.decodeEvent(line, emit); err != nil {
@@ -2586,6 +2652,14 @@ func (d *responsesDecoder) wasGiven(it rItem) bool {
 }
 
 func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
+	return d.decodeWhole(data, emit)
+}
+
+// decodeWhole is decodeEvent of an event that isn't a piece pieceOf reads.
+func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 	var ev struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -2641,7 +2715,9 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				if ev.OutputIndex != nil {
 					c.index = *ev.OutputIndex
 				}
-				d.waiting = append(d.waiting, c)
+				d.waited++
+				c.nth = d.waited
+				d.waiting.add(c)
 				return nil
 			}
 			d.called, d.calling, d.gave = true, true, true
@@ -2662,14 +2738,6 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				d.addedID[*ev.OutputIndex] = ev.Item.ID
 			}
 		}
-	case "response.output_text.delta":
-		d.endCall(emit)
-		d.items = true
-		if ev.Delta != "" {
-			d.gave = true
-			d.texts.delta(ev.ItemID, ev.OutputIndex)
-		}
-		emit(Event{Kind: KText, Text: ev.Delta})
 	case "response.reasoning_summary_part.added":
 		// a summary comes in parts, each a heading and its paragraph; a
 		// client given them as one text is given them apart, as the
@@ -2679,33 +2747,14 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			d.thought = false
 			emit(Event{Kind: KThink, Text: "\n\n"})
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
 		"response.reasoning.delta", "response.reasoning_summary.delta":
-		d.endCall(emit)
-		if ev.Delta != "" && (ev.Type == "response.reasoning_summary_text.delta" || ev.Type == "response.reasoning_summary.delta") {
-			d.thought = true
+		p := replyPiece{typ: ev.Type, delta: ev.Delta, itemID: ev.ItemID}
+		if ev.OutputIndex != nil {
+			p.index, p.placed = *ev.OutputIndex, true
 		}
-		d.items = true
-		if ev.Delta != "" {
-			d.thoughts.delta(ev.ItemID, ev.OutputIndex)
-		}
-		emit(Event{Kind: KThink, Text: ev.Delta})
-	case "response.function_call_arguments.delta":
-		d.items = true
-		if d.giving == nil {
-			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
-				c.lines = append(c.lines, data)
-				if d.calling || c.name == "" {
-					return nil // the open call keeps its own; this one waits its turn, or its name
-				}
-				return d.give(c, emit)
-			}
-		}
-		if d.calling {
-			d.argsDelta(ev.Delta, emit)
-		} else {
-			emit(Event{Kind: KToolArgs, Text: ev.Delta})
-		}
+		return d.decodePiece(p, data, emit)
 	case "response.function_call_arguments.done":
 		if d.giving == nil {
 			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
@@ -2725,6 +2774,9 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				if c := d.waitingCall(ev.Item.ID, ev.OutputIndex); c != nil {
 					c.lines = append(c.lines, data)
 					c.name = cmp.Or(c.name, ev.Item.Name)
+					if !c.ended && d.calling {
+						d.ready = append(d.ready, c)
+					}
 					c.ended = true
 					if d.calling {
 						return nil // it goes when the open call is done with its own
@@ -2803,8 +2855,8 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				// its code and words, not its message alone (#9421)
 				status = eventStatus(data)
 			}
-			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said,
-				Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+			emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(msg, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+				Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 			return nil
 		}
 		// what only this event lists, then, as the reply ends, every call
@@ -2850,8 +2902,52 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 		if status == 0 {
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(msg, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
+	}
+	return nil
+}
+
+// decodePiece reads one piece of a reply's text, reasoning or arguments.
+// p.delta is kept with what it is said in; data and p's item id are the
+// caller's, copied where they are kept.
+func (d *responsesDecoder) decodePiece(p replyPiece, data string, emit func(Event)) error {
+	switch p.typ {
+	case "response.output_text.delta":
+		d.endCall(emit)
+		d.items = true
+		if p.delta != "" {
+			d.gave = true
+			d.texts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KText, Text: p.delta})
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta":
+		d.endCall(emit)
+		if p.delta != "" && (p.typ == "response.reasoning_summary_text.delta" || p.typ == "response.reasoning_summary.delta") {
+			d.thought = true
+		}
+		d.items = true
+		if p.delta != "" {
+			d.thoughts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KThink, Text: p.delta})
+	case "response.function_call_arguments.delta":
+		d.items = true
+		if d.giving == nil {
+			if c := d.waitingCall(p.itemID, p.at()); c != nil {
+				c.lines = append(c.lines, strings.Clone(data))
+				if d.calling || c.name == "" {
+					return nil // the open call keeps its own; this one waits its turn, or its name
+				}
+				return d.give(c, emit)
+			}
+		}
+		if d.calling {
+			d.argsDelta(p.delta, emit)
+		} else {
+			emit(Event{Kind: KToolArgs, Text: p.delta})
+		}
 	}
 	return nil
 }
@@ -2936,6 +3032,7 @@ type responsesEncoder struct {
 	output []any
 	col    collector
 	named  map[string]nsTool // the request's namespaced tools
+	marked bool              // Request.marked
 	// call is the open function_call item's id and name, kept here: the
 	// collector's last part isn't it once a hidden thinking block (signed
 	// with no text, or redacted) has come after the call (#1786)
@@ -3371,6 +3468,7 @@ func (e *responsesEncoder) finish() {
 	}
 	e.closeItem()
 	status, typ := "completed", "response.completed"
+	res.Usage.marked = e.marked
 	extra := map[string]any{"usage": res.Usage.responses(), "incomplete_details": nil}
 	if res.Stop == "length" || res.Stop == "filter" {
 		status, typ = "incomplete", "response.incomplete"

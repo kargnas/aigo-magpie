@@ -128,8 +128,9 @@ func (s *Server) dshCompactElsewhere(r *http.Request, agent, kind, asked string,
 // and with a window known to hold body's tokens with room for the
 // summary. A routing group of the list counts by its own window; it goes
 // past a resting member by itself. A model Amazon Bedrock may refuse for
-// the account's data retention mode (NeedsAWSReview) is taken only when no
-// other does. "" when none does.
+// the account's data retention mode, or that was found since the preset was
+// written (AWSMayRefuse), is taken only when no other does. "" when none
+// does.
 func (s *Server) dshCompactFits(r *http.Request, agent, out string, body []byte, from provider.Protocol) string {
 	need := tokensOf(string(body))
 	need += need/8 + 8192
@@ -145,7 +146,7 @@ func (s *Server) dshCompactFits(r *http.Request, agent, out string, body []byte,
 		if e.Group == "" && s.compactOut(*e.Provider, e.Model, from) {
 			continue
 		}
-		if e.Group == "" && e.Provider.NeedsAWSReview(e.Model) {
+		if e.Group == "" && e.Provider.AWSMayRefuse(e.Model) {
 			last = cmp.Or(last, e.ID)
 			continue
 		}
@@ -167,7 +168,7 @@ func (s *Server) compactOut(p provider.Provider, model string, from provider.Pro
 	cs := s.candidates(p, model, from)
 	now := time.Now()
 	for _, c := range cs {
-		rest, ok := restingOf(c)
+		rest, ok := c.resting()
 		if !ok || rest.there || rest.Why != failQuota && rest.Why != failCredit && rest.Why != failRate || !now.Before(rest.Until) {
 			return false
 		}

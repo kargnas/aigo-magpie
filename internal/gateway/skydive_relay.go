@@ -29,6 +29,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
+	skybridge "github.com/yetone/magpie/internal/skydive/bridge"
 	"github.com/yetone/magpie/internal/skydive/memory"
 	skyrelay "github.com/yetone/magpie/internal/skydive/relay"
 )
@@ -172,16 +173,16 @@ func (s *skydiveRelays) end() {
 // account, describes, sealed, and gives the body for r's client. It is body as it
 // came where nothing can be carried: a client a tunnel stands before, which
 // no packet reaches, or an answer that names no address.
-func (s *skydiveRelays) carry(r *http.Request, c candidate, body []byte) ([]byte, error) {
+func (s *skydiveRelays) carry(r *http.Request, c *candidate, body []byte) ([]byte, error) {
 	o, ok := skydiveDoors(r)
 	if !ok {
 		log.Printf("skydive: a session on %s isn't carried by the gateway: its client came through a tunnel or a proxy, which carries no WebRTC", c.label())
 		return body, nil
 	}
 	var proxied bool
-	o.NoUDP, proxied, o.Dial = skydiveGoesOut(r, c)
+	o.NoUDP, proxied, o.Dial = skydiveGoesOut(r, *c)
 	o.Look = skydiveLook
-	o.Live = skydiveLive(r, c)
+	o.Live = skydiveLive(r, *c)
 	o.Ended = func(st skyrelay.Stats) { s.carried(r, c, proxied, st) }
 	carried, err := skydiveAnswered(body, func(sdp string) (string, error) { return s.open(sdp, skydiveWhose(r), o) })
 	if errors.Is(err, skyrelay.ErrNoAddress) {
@@ -195,11 +196,12 @@ func (s *skydiveRelays) carry(r *http.Request, c candidate, body []byte) ([]byte
 }
 
 // carried is told once a session carried sealed is over.
-func (s *skydiveRelays) carried(r *http.Request, c candidate, proxied bool, st skyrelay.Stats) {
+func (s *skydiveRelays) carried(r *http.Request, c *candidate, proxied bool, st skyrelay.Stats) {
 	if st.Out > 0 {
 		s.heard(skydiveClient(r), true) // so its next is one the gateway reads
 	}
 	log.Printf("skydive: %s", skydiveCarried(c.label(), proxied, st))
+	skydiveRecorded("ChatGPT, carried unread", proxied, skybridge.Stats{Why: st.Why, For: st.For, Client: st.Out > 0, Out: st.Out, In: st.In, Via: st.Via, FarError: st.FarError}, "")
 }
 
 // skydiveDoors is where r's client reaches the relay, and from where; not
@@ -251,7 +253,7 @@ func skydiveDoors(r *http.Request) (skyrelay.Options, bool) {
 func skydiveLive(r *http.Request, c candidate) func() bool {
 	who := access.Caller(r.Context())
 	return func() bool {
-		if _, why := skydiveMay(r, false); why != "" || skydiveMasks(r, c) {
+		if _, why := skydiveMay(r, false); why != "" || skydiveMasks(r, c) != "" {
 			return false
 		}
 		now, ok := access.Lately(who)

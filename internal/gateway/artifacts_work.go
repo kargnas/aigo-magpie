@@ -33,6 +33,7 @@ func (w *pageWork) Go(what string, do func()) {
 				close(w.none)
 			}
 		}()
+		defer contained(what)
 		do()
 	}()
 }
@@ -68,6 +69,7 @@ func stopArtifactWork(why error) {
 		cancel(why)
 	}
 	sends.Unlock()
+	stopVisitorRuns(why, func(*visitorRun) bool { return true })
 	sessionRunsMu.Lock()
 	for _, run := range sessionRuns {
 		run.cancel()

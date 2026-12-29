@@ -41,6 +41,14 @@ const (
 	artifactCallFrames = 2
 )
 
+// callMaxDuration and callClosingLead bound a voice call's lifetime and how
+// far ahead of expiry the host warns the page via onClosing. Vars so tests
+// can exercise the warning and expiry paths in milliseconds.
+var (
+	callMaxDuration = 30 * time.Minute
+	callClosingLead = 60 * time.Second
+)
+
 type callToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -75,7 +83,26 @@ type callSession struct {
 	held           bool                // page held auto-turn detection via holdTurn(true)
 	realtimeTarget *realtimeCallTarget // set before the call is kept, and never after
 	hangUp         context.CancelFunc  // ends the call's voice socket; nil with none open
-	lastAt         time.Time           // under callSessMu, as callSess is
+	createdAt      time.Time
+	closingSent    bool
+	lastAt         time.Time // under callSessMu, as callSess is
+}
+
+func (cs *callSession) closingCheck(now time.Time) (warn bool, expired bool, remainingMs int64) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.createdAt.IsZero() || callMaxDuration <= 0 {
+		return false, false, 0
+	}
+	rem := callMaxDuration - now.Sub(cs.createdAt)
+	if rem <= 0 {
+		return false, true, 0
+	}
+	if callClosingLead > 0 && rem <= callClosingLead && !cs.closingSent {
+		cs.closingSent = true
+		return true, false, rem.Milliseconds()
+	}
+	return false, false, rem.Milliseconds()
 }
 
 var (
@@ -321,18 +348,19 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now().UTC()
 		cs := &callSession{
-			id:       newCallID(),
-			artID:    a.ID,
-			version:  ver,
-			prompt:   c.Prompt,
-			voice:    voice,
-			language: lang,
-			speed:    speed,
-			model:    model,
-			replies:  c.Replies,
-			tools:    c.Tools,
-			history:  []map[string]any{},
-			lastAt:   now,
+			id:        newCallID(),
+			artID:     a.ID,
+			version:   ver,
+			prompt:    c.Prompt,
+			voice:     voice,
+			language:  lang,
+			speed:     speed,
+			model:     model,
+			replies:   c.Replies,
+			tools:     c.Tools,
+			history:   []map[string]any{},
+			createdAt: now,
+			lastAt:    now,
 		}
 		for _, hmsg := range c.History {
 			role, _ := hmsg["role"].(string)
@@ -358,15 +386,18 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 			mode = "realtime"
 		}
 		resp := map[string]any{
-			"callId":   cs.id,
-			"mode":     mode,
-			"canShare": cfg == nil || cfg.CanShare || v.Capabilities.Has("camera") || v.Capabilities.Has("screenshare"),
-			"hasSTT":   AudioModel(catalog.ServesTranscription) != "",
-			"hasTTS":   AudioModel(catalog.ServesSpeech) != "",
+			"callId":        cs.id,
+			"mode":          mode,
+			"canShare":      cfg == nil || cfg.CanShare || v.Capabilities.Has("camera") || v.Capabilities.Has("screenshare"),
+			"hasSTT":        AudioModel(catalog.ServesTranscription) != "",
+			"hasTTS":        AudioModel(catalog.ServesSpeech) != "",
+			"maxDurationMs": callMaxDuration.Milliseconds(),
+			"closingLeadMs": callClosingLead.Milliseconds(),
 		}
 		if cs.realtimeTarget != nil {
 			resp["protocol"] = cs.realtimeTarget.Protocol
 			resp["realtimeModel"] = cs.realtimeTarget.Display
+			resp["micRate"] = cs.realtimeTarget.micRate()
 			resp["wsPath"] = ArtifactPath(a.ID, 0) + artifactAPIDir + "call/ws"
 		}
 		if strings.TrimSpace(c.Opening) != "" {
@@ -394,6 +425,12 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		warnClosing, expired, remMs := cs.closingCheck(time.Now().UTC())
+		if expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		userText := strings.TrimSpace(c.Text)
@@ -459,6 +496,9 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		if len(toolCalls) > 0 {
 			out["toolCalls"] = toolCalls
 		}
+		if warnClosing {
+			out["closing"] = map[string]any{"reason": "time_limit", "remainingMs": remMs}
+		}
 		said.into(out)
 		writeJSON(w, http.StatusOK, out)
 
@@ -466,6 +506,12 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		warnClosing, expired, remMs := cs.closingCheck(time.Now().UTC())
+		if expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		if len(c.Results) == 0 || len(c.Results) > artifactSampleTools {
@@ -500,6 +546,9 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		if len(toolCalls) > 0 {
 			out["toolCalls"] = toolCalls
 		}
+		if warnClosing {
+			out["closing"] = map[string]any{"reason": "time_limit", "remainingMs": remMs}
+		}
 		said.into(out)
 		writeJSON(w, http.StatusOK, out)
 
@@ -507,6 +556,11 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		if _, expired, _ := cs.closingCheck(time.Now().UTC()); expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		cs.mu.Lock()
@@ -523,21 +577,25 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	case "end":
-		callSessMu.Lock()
-		cs := callSess[c.CallID]
-		if cs != nil && cs.artID == a.ID {
-			delete(callSess, c.CallID)
-		} else {
-			cs = nil
-		}
-		callSessMu.Unlock()
-		if cs != nil {
-			cs.endSocket()
-		}
+		endCallSession(c.CallID, a.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"ended": true})
 
 	default:
 		artifactAPIError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("unknown call op %q", c.Op))
+	}
+}
+
+func endCallSession(callID, artID string) {
+	callSessMu.Lock()
+	cs := callSess[callID]
+	if cs != nil && cs.artID == artID {
+		delete(callSess, callID)
+	} else {
+		cs = nil
+	}
+	callSessMu.Unlock()
+	if cs != nil {
+		cs.endSocket()
 	}
 }
 
@@ -643,7 +701,12 @@ func (s *Server) synthesizeCallTTS(r *http.Request, text, voice, lang string) ca
 	if rec.Body.Len() == 0 {
 		return callVoice{why: sampleRefuse(http.StatusBadGateway, "upstream_error", "the text-to-speech model answered with no sound")}
 	}
-	return callVoice{audio: base64.StdEncoding.EncodeToString(rec.Body.Bytes()), mime: "audio/mpeg"}
+	// as the vendor made it: one with no MP3 is given back as a WAV
+	mt := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(mt, "audio/") {
+		mt = "audio/mpeg"
+	}
+	return callVoice{audio: base64.StdEncoding.EncodeToString(rec.Body.Bytes()), mime: mt}
 }
 
 // runCallModelTurn is one turn of the model: what the viewer said, with the
@@ -686,7 +749,7 @@ func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, fr
 	images := slices.ContainsFunc(cs.history, func(m map[string]any) bool {
 		return slices.ContainsFunc(callBlocks(m), func(b map[string]any) bool { return b["type"] == "image" })
 	})
-	model, _, _ := sampleModel(catalogFor(sampleInner(r, nil)), &sampleCall{Tier: "default", Model: cs.model}, images, time.Now(), map[string]bool{})
+	model, _, _ := sampleModel(sampleShown(r), &sampleCall{Tier: "default", Model: cs.model}, images, time.Now(), map[string]bool{})
 	if model == "" {
 		if images {
 			return "", nil, callVoice{}, sampleRefuse(http.StatusServiceUnavailable, "images_unavailable", "none of the models enabled in magpie takes images")

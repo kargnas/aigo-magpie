@@ -186,7 +186,7 @@ func (t *skydiveTry) open(at skyrelay.Options) error {
 func (t *skydiveTry) answer(body []byte) ([]byte, error) {
 	if t.bridge == nil {
 		defer t.stop()
-		return t.s.carry(t.r, t.c, body)
+		return t.s.carry(t.r, &t.c, body)
 	}
 	if a := skydiveClient(t.r); a.IsValid() {
 		wait := time.AfterFunc(skydiveNoShow, func() {
@@ -248,6 +248,7 @@ func (t *skydiveTry) ended(proxied bool, st skybridge.Stats) {
 		line += "; " + t.notes.done()
 	}
 	log.Printf("skydive: %s", line)
+	skydiveRecorded("ChatGPT", proxied, st, t.notes.done())
 }
 
 // message is what goes on of one of the data channel's, and what the one
@@ -279,8 +280,8 @@ func (t *skydiveTry) maskMessage(msg []byte) ([]byte, error) {
 		return msg, nil
 	}
 	if t.mask == nil {
-		if skydiveMasks(t.r, t.c) { // goesOn is about to end it
-			return nil, errSkydiveMasks
+		if why := skydiveMasks(t.r, t.c); why != "" { // goesOn is about to end it
+			return nil, errors.New(why)
 		}
 		return msg, nil
 	}

@@ -188,11 +188,13 @@ func joinSplitCalls(ms []Message) []Message {
 		return ms
 	}
 	out := append(make([]Message, 0, len(ms)-1), ms[:at]...)
-	own := -1 // the message of out whose parts are its own
+	own := -1      // the message of out whose parts are its own
+	called := true // the last of out made calls: looked for once, not for each message joined onto it
 	for i := at; i < len(ms); i++ {
 		n := len(out) - 1
-		if !goesOn(&out[n], &ms[i]) {
+		if !called || ms[i].Role != "assistant" {
 			out = append(out, ms[i])
+			called = ms[i].Role == "assistant" && hasCalls(ms[i].Parts)
 			continue
 		}
 		if own != n {
@@ -276,6 +278,11 @@ type Request struct {
 	envInTurns bool
 	// envDir: that working directory, as the caller names it.
 	envDir string
+	// envGitUnsaid, envSystemUnsaid: the agent is on another computer
+	// (elsewhere), and the instructions that name that working directory
+	// don't say whether it is in a git repository, or don't say the system
+	// (envUnsaidNote).
+	envGitUnsaid, envSystemUnsaid bool
 	// envUnknown: the caller is on another computer (remoteCaller) and its
 	// instructions name no working directory, so the run's own prompt
 	// describes a machine no tool runs on, and nothing says which does
@@ -283,6 +290,9 @@ type Request struct {
 	envUnknown bool
 	// remoteCaller: the request came from another computer (not local).
 	remoteCaller bool
+	// elsewhere: the agent is on another computer (agentElsewhere), and so
+	// is the folder it names (clientWorkDir).
+	elsewhere bool
 	// instructionsKept is set on a request whose read kept the client's
 	// instruction roles in its messages (readResponsesFor, #2532): a
 	// Responses client's own system and developer items, which a relay
@@ -291,6 +301,12 @@ type Request struct {
 	// buildResponses folds it into the instructions, as the Chat and
 	// Anthropic builds do (#4632).
 	instructionsKept bool
+	// startAlone: the client reads its prompt's size from message_start
+	// alone, and is told an estimate there when the upstream counted none
+	// yet (startUsage); marked: the client is another magpie, and is told
+	// which of the reply's counts are estimates, and that its vendor counts
+	// no cache. Both are set by who asked (toldTo).
+	startAlone, marked bool
 	// branch, for the Claude bridge, is the session of the run whose
 	// reply made the calls this request answers after another request
 	// did: its run branches off it there (subscriptionBridge.branch).
@@ -321,6 +337,34 @@ type Request struct {
 	// machine where it didn't take an image (ok123now on X): its run is
 	// claude -p, with the interactive mode on all the same
 	unpasted bool
+	// refusedThrough, for the Claude bridge, is how many of Messages there
+	// are up to and with the last one the interactive mode is known not to
+	// have taken, 0 for none (refusedMessages); sentAs is the last one's
+	// mark from before its images were downloaded, nil when none was
+	refusedThrough int
+	sentAs         *messageMark
+	// begun, for the Claude bridge, is the stream the client already has
+	// open, with nothing but the reply's start and keepalives in it, when
+	// the interactive mode's refusal of the turn's message came: the turn
+	// asked again as claude -p is answered in it
+	begun *begunReply
+	// newerClaude, for the Claude bridge, is the Claude Code this request's
+	// run is started with in place of the ordinary one, "" for that one:
+	// its model is one Anthropic refused the ordinary one as too old for
+	// (claude_newer.go)
+	newerClaude string
+	// guardPrint: the run is claude -p for auto mode's check, which the
+	// newer Claude Code gives back only there (guardPrintCode)
+	guardPrint bool
+	// redone: the turn was asked before, and refused (askedAgain); it is
+	// asked no third time, but as claude -p for a message the interactive
+	// mode of the newer Claude Code didn't take (redoable)
+	redone bool
+	// tooOld is what becomes of a turn refused as made by too old a Claude
+	// Code, its error said as msg: asked again, else the status and words
+	// the client is answered with. begun: the client has some of a reply
+	// already.
+	tooOld func(t *claudeTooOld, msg string, begun bool) (again bool, code int, said string)
 	// hourMarks has the cache marks magpie adds on Anthropic's Messages
 	// (anthropicBody) last an hour: a Responses client's (Codex's), whose
 	// turns are often more than five minutes apart and whose own vendor
@@ -345,11 +389,11 @@ type Request struct {
 	// chatAudio is how a Chat Completions upstream reads input_audio
 	// (chatAudioOf), set with audioOn on Chat.
 	chatAudio chatAudioShape
-	// pdfOn is set on a Chat Completions request built for a plugin model
-	// known to take PDF input (takesPDF, chatPDFOn): an inline PDF the user
-	// gave goes to it as a Chat file part (chatPDFPart) rather than
-	// attachmentText. Non-plugin Chat upstreams stay on attachmentText since
-	// third-party Chat endpoints' file part support is uneven (#934).
+	// pdfOn is set on a Chat Completions request built for a plugin or
+	// remote-magpie model known to take PDF input (takesPDF, chatPDFOn): an
+	// inline PDF the user gave goes to it as a Chat file part (chatPDFPart)
+	// rather than attachmentText. Third-party Chat upstreams stay on
+	// attachmentText since their file part support is uneven (#934).
 	pdfOn bool
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
@@ -423,6 +467,10 @@ type Request struct {
 	// that opens with the same words; a compaction's turn is carried
 	// over only then (carryCompacted)
 	sessioned bool
+	// answered: one of the models the request may go to answered its
+	// conversation before, as its affinity remembers; asked only for a
+	// turn the rules didn't see begin (answeredBefore). nil is not known
+	answered func() bool
 
 	// systemParts: each block of the system prompt as the client sent it
 	// (Anthropic's system blocks, a system or developer message, Responses'
@@ -708,6 +756,12 @@ type Event struct {
 	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
 	// reply with a Code is not continued, nor booked by its Status
 	VendorCode string
+	// ErrType: for KError, what the upstream called the error
+	// (provider.ErrorType), for the usage row to say
+	ErrType string
+	// tooOld: for KError, Anthropic refused the request for the Claude Code
+	// it came from (claude_newer.go)
+	tooOld *claudeTooOld
 }
 
 // Usage counts tokens.
@@ -730,6 +784,9 @@ type Usage struct {
 	// cacheUnknown: the reply said its vendor counts no cache tokens
 	// (a plugin's magpie_cache_unknown), so a CacheRead of 0 is not a miss
 	cacheUnknown bool
+	// marked: it is told to another magpie, with Estimated and
+	// cacheUnknown said (Request.marked)
+	marked bool
 	// searches: the web searches the reply says its model ran with its
 	// provider's own tool (searchTally, Claude Code's WebSearch), for the
 	// request log's Web search rows and Anthropic's server_tool_use
@@ -779,7 +836,8 @@ type Usage struct {
 	// Estimated is how much of the counts above is a plugin's estimate
 	// rather than its vendor's count (cUsage's MagpieEstimated,
 	// plugins#1615; aUsage's Estimated, its cache too, plugins#1917):
-	// told to the client, never booked (real, billed)
+	// told to the client, never booked (real, billed). Which part it is
+	// is told only to another magpie (usage_marks.go)
 	Estimated *Usage `json:"estimated,omitempty"`
 	// Credits is what the reply said the request cost in its plan's own
 	// credits, nil when it said none: WorkBuddy's usage.credit, the
@@ -993,6 +1051,7 @@ type collector struct {
 	// string copied the whole reply so far every time
 	text   textRope
 	textAt int
+	sig    growing // the last reasoning's signature, joined
 	// fresh: a KThinkStart said the next reasoning is a block of its own
 	fresh bool
 	err   string
@@ -1001,7 +1060,9 @@ type collector struct {
 	errCode   string
 	errSaid   json.RawMessage
 	errVendor string // the vendor's own code (Event.VendorCode)
+	errType   string // what it called the error (Event.ErrType)
 	errResets time.Time
+	errTooOld *claudeTooOld
 }
 
 func (c *collector) last(k Kind) *Part {
@@ -1085,7 +1146,7 @@ func (c *collector) add(ev Event) {
 		// a block signed with no text in it (Claude's thinking when its
 		// display is omitted) is a block all the same (#1445)
 		if p := c.open(); p != nil {
-			p.Signature += ev.Text
+			p.Signature = c.sig.add(p.Signature, "", ev.Text)
 			if ev.Name != "" {
 				p.SignedBy = ev.Name
 			}
@@ -1126,7 +1187,7 @@ func (c *collector) add(ev Event) {
 		}
 	case KError:
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
-		c.errVendor = ev.VendorCode
+		c.errVendor, c.errType, c.errTooOld = ev.VendorCode, ev.ErrType, ev.tooOld
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
@@ -1377,11 +1438,9 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			}
 		}
 	}
+	var said growing
 	for _, a := range audio {
-		if text != "" {
-			text += "\n"
-		}
-		text += attachmentText(a)
+		text = said.add(text, "\n", attachmentText(a))
 	}
 	return text, images, audio
 }

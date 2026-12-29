@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
@@ -45,12 +46,13 @@ var sendAgentNames = map[string]string{"claude": "Claude Code", "codex": "Codex"
 // sendFor is the longest a run may take.
 const sendFor = 20 * time.Minute
 
-// sendLook says where an agent's command is, as an absolute path; a var
-// so tests can fake it. Claude Desktop's claude.exe isn't Claude Code's
-// (proc.ClaudeDesktop), and proc's lookups pass over it.
+// sendLook says where an agent's command is, as an absolute path, on PATH or
+// where the Agents page finds one (proc.FindTool); a var so tests can fake
+// it. Claude Desktop's claude.exe isn't Claude Code's (proc.ClaudeDesktop),
+// and proc's lookups pass over it.
 var sendLook = func(agent string) string {
-	p, err := proc.LookPath(agent)
-	if err != nil || !filepath.IsAbs(p) {
+	p := proc.FindTool(agent)
+	if !filepath.IsAbs(p) {
 		return ""
 	}
 	return p
@@ -222,14 +224,21 @@ var sends = struct {
 	busy   map[string]bool
 	queue  map[string][]sendJob
 	cancel map[string]context.CancelCauseFunc // by artifact\x00thread
-}{busy: map[string]bool{}, queue: map[string][]sendJob{}, cancel: map[string]context.CancelCauseFunc{}}
+	// off are those just taken off the queue, by the same, until their
+	// thread is saved so
+	off map[string]int
+}{busy: map[string]bool{}, queue: map[string][]sendJob{}, cancel: map[string]context.CancelCauseFunc{}, off: map[string]int{}}
 
 // a run this process has no more reads as failed (artifact's atwork.go)
 func init() {
+	artifact.LANContained = InContainer
 	artifact.RunHere = func(id, tid string) bool {
+		if visitorRunOn(id, tid) {
+			return true
+		}
 		sends.Lock()
 		defer sends.Unlock()
-		return sends.cancel[id+"\x00"+tid] != nil || slices.ContainsFunc(sends.queue[id], func(q sendJob) bool { return q.thread == tid })
+		return sends.cancel[id+"\x00"+tid] != nil || sends.off[id+"\x00"+tid] > 0 || slices.ContainsFunc(sends.queue[id], func(q sendJob) bool { return q.thread == tid })
 	}
 }
 
@@ -290,20 +299,30 @@ func (s *Server) sendThread(a *artifact.Artifact, tid, ag string) error {
 
 // stopThread stops thread tid's run, and takes it off the queue.
 func (s *Server) stopThread(id, tid string) error {
+	key := id + "\x00" + tid
 	sends.Lock()
 	n := len(sends.queue[id])
 	sends.queue[id] = slices.DeleteFunc(sends.queue[id], func(q sendJob) bool { return q.thread == tid })
 	waited := len(sends.queue[id]) < n
-	cancel := sends.cancel[id+"\x00"+tid]
+	cancel := sends.cancel[key]
+	if waited && cancel == nil {
+		sends.off[key]++
+	}
 	sends.Unlock()
 	if cancel != nil {
 		cancel(nil) // its run says the end
 		return nil
 	}
-	if waited {
-		return artifact.SetRun(id, tid, nil)
+	if !waited {
+		return nil
 	}
-	return nil
+	err := artifact.SetRun(id, tid, nil)
+	sends.Lock()
+	if sends.off[key]--; sends.off[key] == 0 {
+		delete(sends.off, key)
+	}
+	sends.Unlock()
+	return err
 }
 
 func (s *Server) sendQueue(id string) {
@@ -461,6 +480,7 @@ func endWhenGone(ctx context.Context, end func(), gone func() bool) <-chan struc
 	over := make(chan struct{})
 	go func() {
 		defer close(over)
+		defer contained("the look whether a run's page is gone")
 		t := time.NewTicker(goneLook)
 		defer t.Stop()
 		for {
@@ -656,7 +676,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		// no project's, and has its claude.exe: a bare claude asked for
 		// there by cmd.exe or a child of the run is the app's
 		// (czr on Discord).
-		dir = filepath.Join(artifact.Dir(), ".runs", a.ID)
+		dir = artifact.RunsDir(a.ID)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}
@@ -684,7 +704,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		}
 		return res.Result, nil
 	case "codex":
-		last, err := os.CreateTemp("", "magpie-send-*.txt")
+		last, err := appdir.CreateTemp("", "magpie-send-*.txt")
 		if err != nil {
 			return "", err
 		}
@@ -821,7 +841,7 @@ func sendAgy(ctx context.Context, dir, prompt, bin, sid string) (string, error) 
 		}
 	}
 	perm["allow"], settings["permissions"] = allow, perm
-	f, err := os.CreateTemp("", "magpie-send-agy-*.json")
+	f, err := appdir.CreateTemp("", "magpie-send-agy-*.json")
 	if err != nil {
 		return "", err
 	}

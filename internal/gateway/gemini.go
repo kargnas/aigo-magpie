@@ -275,7 +275,7 @@ var genReadOrBuilt = map[string]bool{
 func parseGemini(body []byte) (*Request, error) {
 	body = geminiCamel(body)
 	var g gRequest
-	if err := json.Unmarshal(body, &g); err != nil {
+	if err := decodeJSON(body, &g); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
 	r := &Request{Model: g.Model, Stream: g.Stream, hideThoughts: true, GeminiServiceTier: tierWord(g.ServiceTier)}
@@ -319,7 +319,7 @@ func parseGemini(body []byte) (*Request, error) {
 		var raw struct {
 			GenerationConfig map[string]json.RawMessage `json:"generationConfig"`
 		}
-		if json.Unmarshal(body, &raw) == nil {
+		if decodeJSON(body, &raw) == nil {
 			for k, v := range raw.GenerationConfig {
 				if !genReadOrBuilt[k] && len(v) > 0 && string(v) != "null" {
 					if r.GenConfig == nil {
@@ -473,7 +473,7 @@ func parseGemini(body []byte) (*Request, error) {
 	var rawTools struct {
 		Tools []map[string]json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &rawTools) == nil {
+	if decodeJSON(body, &rawTools) == nil {
 		for _, t := range rawTools.Tools {
 			search, kept := googleTools(t, false)
 			r.WebSearch = r.WebSearch || search
@@ -589,6 +589,8 @@ func geminiText(raw json.RawMessage) string {
 // text and images. Left unread, the model never saw what the tool read and
 // made it up (#1038).
 func functionResponseParts(parts []gPart, text *string) (images, files []Part) {
+	var said growing
+	blank := strings.TrimSpace(*text) == ""
 	for _, p := range parts {
 		var part Part
 		switch {
@@ -597,10 +599,12 @@ func functionResponseParts(parts []gPart, text *string) (images, files []Part) {
 		case p.FileData != nil:
 			part = Part{MediaType: p.FileData.MimeType, URL: p.FileData.FileURI}
 		case p.Text != "" && !p.Thought:
-			if strings.TrimSpace(*text) != "" {
-				*text += "\n\n"
+			between := ""
+			if !blank {
+				between = "\n\n"
 			}
-			*text += p.Text
+			*text = said.add(*text, between, p.Text)
+			blank = blank && strings.TrimSpace(p.Text) == ""
 			continue
 		default:
 			continue

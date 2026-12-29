@@ -151,8 +151,13 @@ type KeyRest struct {
 	Probed bool `json:"probed,omitempty"`
 	// By: what set how long (gateway.Rest.By): "resets" or "retry-after"
 	// when the vendor named the time, "disabled" for an account its
-	// vendor disabled, out until the user acts
+	// vendor disabled, out until the user acts, "turned-away" for one xAI
+	// refuses request after request, "conversation" for one that doesn't
+	// rest but has a conversation held from it, which xAI refused
 	By string `json:"by,omitempty"`
+	// Conversations: how many are held from it, Until the first of them
+	// is sent to it again (gateway.Rest.Conversations)
+	Conversations int `json:"conversations,omitempty"`
 	// Vendor: who disabled it, for a "disabled" rest (gateway.Rest.Vendor)
 	Vendor string `json:"vendor,omitempty"`
 	// Model: the one model resting, the account still answering its
@@ -172,25 +177,25 @@ type KeyRest struct {
 
 // RestKey is what the gateway rests the key k of a provider by: the
 // provider's id while it has one key on, else the id and the key's.
-func (p Provider) RestKey(k KeyInfo) string { return p.RestKeys()(k) }
+func (p *Provider) RestKey(k KeyInfo) string { return p.RestKeys()(k) }
 
 // RestKeys is RestKey for each of a provider's keys in turn, whether it
 // has more than one on found once: found again for every key, a list of
 // a thousand keys was read a thousand times over, and the Providers page
 // took seconds to draw it, minutes for five thousand (@NetRozee on X).
-func (p Provider) RestKeys() func(KeyInfo) string {
-	several := p.severalOn()
+func (p *Provider) RestKeys() func(KeyInfo) string {
+	id, several := p.ID, p.severalOn()
 	return func(k KeyInfo) string {
 		if several {
-			return p.ID + "#" + k.ID
+			return id + "#" + k.ID
 		}
-		return p.ID
+		return id
 	}
 }
 
 // severalOn is len(p.KeysOn()) > 1 without listing them: a key on after
 // the first that isn't the first again.
-func (p Provider) severalOn() bool {
+func (p *Provider) severalOn() bool {
 	if p.Key == "" {
 		return false
 	}
@@ -326,7 +331,7 @@ const keyIDsCap = 4096
 func KeyID(key string) string { return keyID(key) }
 
 // KeyList is a provider's keys, in the order requests try them.
-func (p Provider) KeyList() []KeyInfo {
+func (p *Provider) KeyList() []KeyInfo {
 	var out []KeyInfo
 	if p.Key != "" {
 		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: shownWeight(p.KeyWeight, p.KeyWeightTenths), Plan: p.KeyPlan, BalanceAuth: p.keyBalanceAuthInfo(p.Key), AccessKey: p.keyAccessKeyInfo(p.Key), Qianfan: p.qianfanKeyInfo(p.Key), Qianwen: p.qianwenKeyInfo(p.Key)})
@@ -340,7 +345,7 @@ func (p Provider) KeyList() []KeyInfo {
 // KeysOn is the keys in use, first to last: the first key, then every
 // saved one that's on. A key listed twice — providers.json's "keys"
 // naming the first key again, as #1772's did — is one key, asked once.
-func (p Provider) KeysOn() []KeyAccount {
+func (p *Provider) KeysOn() []KeyAccount {
 	keysListed.Add(1)
 	if p.Key == "" {
 		return nil
@@ -409,7 +414,7 @@ func AddKey(id, name, key string, proto Protocol) error {
 // none of their own, "" when it has no such key: OpenCode Zen's public,
 // which its free models answer (normalize gives it to a Zen provider
 // saved with no key).
-func (p Provider) AnonymousKey() string {
+func (p *Provider) AnonymousKey() string {
 	if p.Preset == "opencode-zen" {
 		return OpenCodeAnonymousKey
 	}
@@ -417,7 +422,7 @@ func (p Provider) AnonymousKey() string {
 }
 
 // HasKey reports whether key is one of the provider's, on or off.
-func (p Provider) HasKey(key string) bool {
+func (p *Provider) HasKey(key string) bool {
 	id := keyID(key)
 	for _, k := range p.KeyList() {
 		if k.ID == id {
@@ -519,9 +524,10 @@ func AddKeys(id string, keys []string, proto Protocol) (added, had int, err erro
 }
 
 // keyReadsAtOnce is how many of one provider's keys have their balance,
-// plan or limits read from the vendor at once. Every key at once was a
-// thousand requests to one relay together for a provider of a thousand
-// keys (@NetRozee on X); other providers' keys are read beside them.
+// plan, limits or model list read from the vendor at once. Every key at
+// once was a thousand requests to one relay together for a provider of a
+// thousand keys (@NetRozee on X); other providers' keys are read beside
+// them.
 const keyReadsAtOnce = 8
 
 // keySlots is one read's slots, keyReadsAtOnce for each provider.
@@ -652,7 +658,7 @@ func (k KeyAccount) WeightOf() float64 { return joinWeight(k.Weight, k.WeightTen
 
 // FirstKeyWeight is the first key's weight, as KeyAccount.WeightOf: on a
 // provider using one key (WithKey), that key's.
-func (p Provider) FirstKeyWeight() float64 { return joinWeight(p.KeyWeight, p.KeyWeightTenths) }
+func (p *Provider) FirstKeyWeight() float64 { return joinWeight(p.KeyWeight, p.KeyWeightTenths) }
 
 // shownWeight is a key's weight in KeyInfo: 0, left out, for the default.
 func shownWeight(whole, tenths int) float64 {
@@ -667,8 +673,14 @@ func shownWeight(whole, tenths int) float64 {
 // protocol when k has one. It has none left when p doesn't serve that
 // protocol.
 func (p Provider) WithKey(k KeyAccount) Provider {
-	p.setFirst(k)
-	p = p.atKeyPlan(k.Plan)
+	p.TakeKey(&k)
+	return p
+}
+
+// TakeKey is WithKey in place, for a copy of the caller's own.
+func (p *Provider) TakeKey(k *KeyAccount) {
+	p.setFirst(*k)
+	p.moveToKeyPlan(k.Plan)
 	p.keyView = true
 	if k.Protocol != "" {
 		for _, pr := range Protocols {
@@ -689,7 +701,6 @@ func (p Provider) WithKey(k KeyAccount) Provider {
 			p.Gemini = ""
 		}
 	}
-	return p
 }
 
 // findKey is where a key is among p.Keys: -1 for the first key, and ok

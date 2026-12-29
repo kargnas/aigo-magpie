@@ -38,6 +38,10 @@ import (
 // The providers page: the vendors the user added, the presets they can add
 // with one key, the gateway that fronts them, and who is routed where.
 
+// givenPersistent are the levels a model whose own aren't known can be
+// given where Persistent is one of them (provider.HandLevels).
+var givenPersistent = append(slices.Clone(provider.Levels), provider.PersistentEffort)
+
 type modelJSON struct {
 	ID      string   `json:"id"`
 	Name    string   `json:"name"`              // the user's name for it, if they gave one
@@ -58,6 +62,7 @@ type modelJSON struct {
 	Own        bool    `json:"ownImages,omitempty"` // its vendor's answer, which a staged Restore default shows
 	On         bool    `json:"on"`                  // exposed to agents
 	Best       bool    `json:"best,omitempty"`      // the newest of its family in the list: what Best in family serves (provider.NewestInFamily)
+	Found      bool    `json:"found,omitempty"`     // listed for Bedrock after its preset's, so not served with none picked (provider.FoundOnBedrock)
 	Context    int     `json:"context,omitempty"`   // the window agents are told: the user's, else Listed
 	Whole      int     `json:"whole,omitempty"`     // the window prompt and reply share, when models.dev gives one larger than Context, its input limit (catalog.WholeOf; plugins#2380): what the context badge says
 	Output     int     `json:"output,omitempty"`    // the reply limit agents are told: provider.ReplyLimit within Context (provider.OutputWithin)
@@ -212,21 +217,25 @@ func keysApart(listed, on []string, at map[string]int) ([]string, int) {
 }
 
 type providerJSON struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	Icon      string            `json:"icon"`
-	IconFrom  string            `json:"iconFrom,omitempty"` // the address Icon was fetched from (provider.IconFrom)
-	Preset    string            `json:"preset"`
-	Host      string            `json:"host"`
-	Chat      string            `json:"chat"`
-	Responses string            `json:"responses"`
-	Anthropic string            `json:"anthropic"`
-	Gemini    string            `json:"gemini,omitempty"` // a Gemini API's base (#1346)
-	Decide    string            `json:"decide,omitempty"` // a decision API: it only routes groups
-	Catalog   string            `json:"catalog"`
-	Website   string            `json:"website"`
-	KeysURL   string            `json:"keysUrl"`
-	Headers   map[string]string `json:"headers,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// a subscription's name of the user's own, and its vendor's while
+	// Name is that one (provider.DisplayName)
+	DisplayName string            `json:"displayName,omitempty"`
+	VendorName  string            `json:"vendorName,omitempty"`
+	Icon        string            `json:"icon"`
+	IconFrom    string            `json:"iconFrom,omitempty"` // the address Icon was fetched from (provider.IconFrom)
+	Preset      string            `json:"preset"`
+	Host        string            `json:"host"`
+	Chat        string            `json:"chat"`
+	Responses   string            `json:"responses"`
+	Anthropic   string            `json:"anthropic"`
+	Gemini      string            `json:"gemini,omitempty"` // a Gemini API's base (#1346)
+	Decide      string            `json:"decide,omitempty"` // a decision API: it only routes groups
+	Catalog     string            `json:"catalog"`
+	Website     string            `json:"website"`
+	KeysURL     string            `json:"keysUrl"`
+	Headers     map[string]string `json:"headers,omitempty"`
 	// JSON fields added to each request's body (provider.ExtraBody, #1604)
 	ExtraBody provider.ExtraBody `json:"extraBody,omitempty"`
 	// headers of the vendor's reply passed on (provider.ReplyHeaders, #4145)
@@ -509,11 +518,12 @@ type providerJSON struct {
 	// offers a test on one of them, an account off tested before it is
 	// turned on
 	TestPicks []provider.TestPick `json:"testPicks,omitempty"`
-	// ServedCheck is set when its accounts can be set beside each other
-	// for the model that answered them, two or more signed-in accounts
-	// that are on (servedCheckable; gateway.ServedStats, gateway.CheckServed): the account rows
-	// say which the backend moved, and a chip's right-click checks each
-	ServedCheck bool `json:"servedCheck,omitempty"`
+	// ServedCheck is how many of its signed-in accounts are on and can be
+	// asked which model answers them, one only for ChatGPT's
+	// (servedCheckable; gateway.ServedStats, gateway.CheckServed): the
+	// account rows say which the backend moved, and a chip's right-click
+	// checks each
+	ServedCheck int `json:"servedCheck,omitempty"`
 	// DecideTest is set when its decision models can each be sent a
 	// System One question (provider.AsksDecideModels): a mixed
 	// provider's Jev too, beside its conversation models
@@ -543,7 +553,10 @@ type providerJSON struct {
 	// Speaks: the APIs a provider of keys has a URL for, which a model's
 	// own API set in the editor is checked against (NoAPI); none for a
 	// sign-in, whose models are never left out for it
-	Speaks   []string `json:"speaks,omitempty"`
+	Speaks []string `json:"speaks,omitempty"`
+	// Persists: its models may be given Codex's Persistent by hand
+	// (provider.SetsPersistent), on Responses
+	Persists bool     `json:"persists,omitempty"`
 	Fallback []string `json:"fallback"` // where requests go when this one can't take them
 	Routing  string   `json:"routing"`  // how requests spread over its keys or accounts
 	Affinity string   `json:"affinity"` // how long a conversation stays with who answered it
@@ -590,6 +603,8 @@ type providerJSON struct {
 	// sign-in, or signs agy in, to the next account with room by itself
 	// (provider.Provider.AutoSwitchOn)
 	AutoSwitch bool `json:"autoSwitch"`
+	// SwitchNext: which account that move goes to (provider.Provider.SwitchNext)
+	SwitchNext string `json:"switchNext,omitempty"`
 	// PiAutoSwitch: magpie rotates Pi's own ChatGPT login (~/.pi/agent/auth.json)
 	// when the account Pi uses runs out of allowance (ErEbus on Discord).
 	PiAutoSwitch bool `json:"piAutoSwitch,omitempty"`
@@ -760,7 +775,15 @@ type providerJSON struct {
 	// said there, and a chip's right-click starts from it (iceloon on X)
 	MediaKinds map[string]string `json:"mediaKinds,omitempty"`
 	Unlisted   bool              `json:"unlisted"` // its models serve only through routing groups
-	NoModels   bool              `json:"noModels"` // Select none: none of its models served (#1818)
+	// HideGrouped: one in a routing group is listed only through it
+	// (provider.Provider.HideGrouped), LeftTo those now, by model id, with
+	// the groups' names
+	HideGrouped bool            `json:"hideGrouped,omitempty"`
+	LeftTo      byKey[[]string] `json:"leftTo,omitempty"`
+	NoModels    bool            `json:"noModels"` // Select none: none of its models served (#1818)
+	// PicksAway are the picks it serves none without, its list having left
+	// them out for now (provider.PicksAway): the row and the editor say so
+	PicksAway []string `json:"picksAway,omitempty"`
 	// Best in family: with nothing picked, only the newest model of each
 	// family it lists is served (provider.Provider.BestInFamily)
 	BestInFamily bool `json:"bestInFamily"`
@@ -936,7 +959,7 @@ func heldAgents() []*agent.Agent { return provider.Held("agent.All", agent.All) 
 func accountLabel(p provider.Provider) (name, icon string) {
 	a := p.Account
 	if a == nil {
-		return p.Name, p.Icon
+		return p.Shown(), p.Icon
 	}
 	name, icon = a.Agent, "generic"
 	if a.Agent == "factory" {
@@ -972,7 +995,7 @@ func accountLabel(p provider.Provider) (name, icon string) {
 		// a plugin's sign-in: named for the provider it signs in to
 		name, icon = pp.Name, pluginIcon(pp)
 		if name == "" {
-			name = p.Name
+			name = p.Shown()
 		}
 		if provider.PluginServes(pp.ID) {
 			icon = p.Icon // the built-in's, as it was
@@ -980,7 +1003,7 @@ func accountLabel(p provider.Provider) (name, icon string) {
 		return name, icon
 	}
 	// its plugin not listed now: the provider's own name and logo
-	name, icon = p.Name, p.Icon
+	name, icon = p.Shown(), p.Icon
 	if icon == "" {
 		icon = "generic"
 	}
@@ -1152,7 +1175,7 @@ func gatewayMedia(p provider.Provider, info providerJSON) []gwMediaJSON {
 			if slices.Contains(hidden, id) || kind == catalog.ServesEmbedding && !embeds(id) {
 				continue
 			}
-			if _, off := provider.ModelDisabled(p.ID, id); off {
+			if _, off := provider.ModelDisabled(&p, id); off {
 				continue
 			}
 			out = append(out, gwMediaJSON{Kind: kind, ID: p.ID + "/" + id, Name: names[id], Provider: p.ID, Path: gateway.MediaPaths[kind]})
@@ -1223,8 +1246,8 @@ func (g *gwGroupJSON) addMembers(ms []provider.Member, icons bool) {
 		if !hasJoined(g.Members, m.Provider.ID, m.Model) {
 			g.Members = append(g.Members, ids.join(m.Provider.ID, m.Model))
 		}
-		if !slices.Contains(names, m.Provider.Name) {
-			names = append(names, m.Provider.Name)
+		if !slices.Contains(names, m.Provider.Shown()) {
+			names = append(names, m.Provider.Shown())
 			if icons {
 				shown = append(shown, m.Provider.Icon)
 			}
@@ -1363,6 +1386,8 @@ type providersJSON struct {
 type unremovedJSON struct {
 	ID    string `json:"id"`
 	Error string `json:"error"`
+	// Used is the settings on its models, when they are why
+	Used []provider.Used `json:"used,omitempty"`
 }
 
 // agentModel is the model an agent is on, as magpie's catalog names it.
@@ -1438,7 +1463,7 @@ func groupsOnce(find func(string) (provider.Group, []provider.Member, bool)) fun
 // vendor's own (provider.OwnClient): OpenCode's, Cline's, Kilo's, another
 // magpie.
 func presetOwnClient(pr provider.PresetDef) bool {
-	return provider.Provider{Preset: pr.ID, Chat: pr.Chat, Responses: pr.Responses, Anthropic: pr.Anthropic}.OwnClient()
+	return (&provider.Provider{Preset: pr.ID, Chat: pr.Chat, Responses: pr.Responses, Anthropic: pr.Anthropic}).OwnClient()
 }
 
 // desktopNumbers are the numbers Claude Desktop's menu says beside the
@@ -1483,8 +1508,19 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 // ~1,360 allocations.
 type infoSets struct {
 	exposed, newest, seen map[string]bool
+	// left is provider.LeftToGroups, read by leftToGroups
+	left func() map[string][]string
 	// rows is where a poll's model rows are made, when it has one
 	rows *modelRows
+}
+
+// leftToGroups is provider.LeftToGroups for no agent in particular, read
+// once for the providers that share s.
+func (s *infoSets) leftToGroups() map[string][]string {
+	if s.left == nil {
+		s.left = sync.OnceValue(func() map[string][]string { return provider.LeftToGroups("") })
+	}
+	return s.left()
 }
 
 // modelRows is a Providers poll's model rows, made in what the poll
@@ -1547,22 +1583,25 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 	avail := ls.Available
 	accountCaps, windowCaps := p.CapShares()
 	out := providerJSON{
-		ID: p.ID, Name: p.Name, Icon: p.Icon, IconFrom: p.IconFrom, Preset: p.Preset, Host: p.Host(),
+		ID: p.ID, Name: p.Shown(), DisplayName: p.DisplayName, Icon: p.Icon, IconFrom: p.IconFrom, Preset: p.Preset, Host: p.Host(),
 		Chat: p.Chat, Responses: p.Responses, Decisions: p.Decisions, TakesDecisions: p.TakesDecisions(), Anthropic: p.Anthropic, Gemini: p.Gemini, Decide: p.Decide, BaseAPI: p.BaseAPI, ModelTest: p.ModelTest(), TestsAs: p.TestClients(), TestPicks: p.TestPicks(), DecideTest: p.AsksDecideModels(), MarksKinds: p.MarksKinds(),
 		Catalog: p.Catalog, Website: p.Website, KeysURL: p.KeysURL,
 		Proxy: p.Proxy, AccountProxies: p.AccountProxies, AccountModels: p.AccountModels, AccountAdded: p.AccountAdded, AccountCaps: accountCaps, AccountWindowCaps: windowCaps, AccountWindowAmounts: p.AccountWindowAmounts, AccountWindowPaces: p.AccountWindowPaces, AccountNames: p.AccountNames, Headers: p.Headers, ExtraBody: p.ExtraBody, ReplyHeaders: p.ReplyHeaders, PassHeaders: p.PassHeaders, Searches: p.Searches, Cline: p.ClinePinnable(), PinUpstream: p.PinUpstream, Unredacted: p.Unredacted, ReplayReasoning: p.ReplayReasoning, CountFree: p.CountFree, Billing: p.Billing, BillingKind: p.BillingKind(), InsecureTLS: p.InsecureTLS, TakesInsecureTLS: p.TakesInsecureTLS(), HTTP1: p.HTTP1, TakesHTTP1: p.TakesHTTP1(), ClientCert: tilde(p.ClientCert), ClientKey: tilde(p.ClientKey), ServerCA: tilde(p.ServerCA), TakesClientCert: p.TakesClientCert(), ServerPin: p.ServerPin, TakesServerPin: p.TakesServerPin(), Resolve: p.Resolve, TakesResolve: p.TakesResolve(), Addresses: p.Addresses, TakesAddresses: p.TakesAddresses(), Socket: p.Socket, TakesSocket: p.TakesSocket(), SocketDefault: p.SocketByDefault(), SocketFallback: socketFallbackFor(p), LimitRestOff: p.LimitRestOff, RateRestOff: p.RateRestOff, TakesLimitRestOff: p.TakesLimitRestOff(), LimitRestCap: p.LimitRestCap, RetryInPlaceOff: p.RetryInPlaceOff, RetryCount: p.RetryCount, RetryCodes: p.RetryCodes, PassCodes: p.PassCodes, UpstreamProviders: p.UpstreamProviders, ImageFilesOff: p.ImageFilesOff, TakesImageFiles: p.TakesImageFiles(), NativeFetch: p.NativeFetch, TakesNativeFetch: p.TakesNativeFetch(), Flex: p.Flex, TakesFlex: p.TakesFlex(), TakesCheckin: provider.RelayCheckinTakes(p), NativeCompaction: p.NativeCompaction, CarriesCompaction: p.CarriesCompaction(), PassUserAgent: !p.MagpieUserAgent, OwnClient: p.OwnClient(), PassErrors: p.PassErrors, TakesPassErrors: p.TakesPassErrors(), StreamOff: p.StreamOff, StreamOnly: p.StreamOnly, AuthHeader: p.AuthHeader, BothAuth: p.BothAuth(), BalanceURL: p.BalanceURL, BalancePath: p.BalancePath, BalanceMethod: p.BalanceMethod, BalanceEvery: p.BalanceEvery, QuotaGroups: p.QuotaGroups, NoBalanceProbe: p.NoBalanceProbe, ModelsURL: p.ModelsURL, MediaURL: p.MediaURL, MediaAPI: p.MediaAPI, ListOff: p.ListsOff(), TakesListOff: p.Account == nil && !p.IsPlugin() && !p.DecideOnly(), TakesModelHeaders: p.Account == nil, PicksUpstream: p.PicksUpstream(), DecideAPIKind: p.DecideAPIKind(),
 		Ready: p.Ready(), Chosen: p.PicksOf(avail), Agents: make([]providerAgent, 0, len(agents)),
-		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, Isolated: p.Isolated, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), PiAutoSwitch: p.PiAutoSwitch, PiPool: p.PiPool, CodexContinue: p.CodexContinue, Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, NoModels: p.ServesNone(), BestInFamily: p.BestInFamily && !p.Picking() && !p.NoModels, FreeOnly: p.FreeOnly && !p.Picking() && !p.NoModels, Off: p.Off, OffUntil: p.OffUntilAt(), Contexts: p.Contexts,
+		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, Isolated: p.Isolated, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), SwitchNext: p.SwitchNext, PiAutoSwitch: p.PiAutoSwitch, PiPool: p.PiPool, CodexContinue: p.CodexContinue, Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, HideGrouped: p.HideGrouped, NoModels: p.ServesNone(), PicksAway: p.PicksAway(), BestInFamily: p.BestInFamily && !p.Picking() && !p.NoModels, FreeOnly: p.FreeOnly && !p.Picking() && !p.NoModels, Off: p.Off, OffUntil: p.OffUntilAt(), Contexts: p.Contexts,
 		MaxConcurrency: p.MaxConcurrency, PluginConcurrency: p.PluginConcurrency(), MaxAccounts: p.MaxAccounts, PluginAccounts: p.PluginAtOnce(), PriceRate: p.PriceRate, KeyPriceRates: p.KeyPriceRates, TopUpRate: p.TopUpRate, RateReadHours: p.RateReadHours, KeyGroupRates: keyGroupRatesOf(p), KeyRateFactors: p.KeyRateFactors, EndpointPriceRates: p.EndpointPriceRates, RateEndpoints: rateEndpointsOf(p), AgentAccounts: p.AgentAccounts,
 		RateWindows: p.RateWindows, RateNow: rateNowOf(p, time.Now()),
 		AccountConcurrency: p.AccountConcurrency, AccountWeights: p.AccountWeightsShown(), QueueLimit: p.QueueLimit, QueueWait: p.QueueWait, NoQueue: p.NoQueue, FirstToken: p.FirstToken, MaxRPM: p.MaxRPM, MaxSessions: p.MaxSessions, MaxImages: p.MaxImages, ImageSide: p.ImageSide,
 		Outputs: provider.OutputsOf(p.ID), Compacts: provider.CompactsOf(p.ID),
 	}
+	if p.ShownAs != "" {
+		out.VendorName = p.Name
+	}
 	if len(p.Match) > 0 {
 		out.Match = p.Match
 		out.Matched = p.MatchedOf(avail, out.Chosen)
 	}
-	out.ServedCheck = servedCheckable(p.Account != nil, out.TestPicks)
+	out.ServedCheck = servedCheckable(p, out.TestPicks)
 	if p.Account != nil && p.Account.Agent == p.ID {
 		out.SignInMoves = provider.SignInMovesOf(p.ID)
 	}
@@ -1605,6 +1644,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			}
 		}
 	}
+	out.Persists = p.SetsPersistent()
 	if out.Chosen == nil {
 		out.Chosen = []string{}
 	}
@@ -1694,6 +1734,8 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			out.KeyList[i].Rest = &provider.KeyRest{Why: r.Why, Status: r.Status, Until: r.Until, Key: key, Probed: r.Probed, By: r.By, Vendor: r.Vendor, Error: r.Error, Rate: r.Rate}
 		} else if n, ok := limitNoticeOf(key); ok {
 			out.KeyList[i].Rest = noticeRest(n)
+		} else if h, ok := conversationHoldOf(key); ok {
+			out.KeyList[i].Rest = holdRest(h)
 		}
 	}
 	keyModelRests(p.ID, out.KeyList, restKey)
@@ -1772,6 +1814,16 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			out.KeptBy[m] = gs
 		}
 	}
+	if p.HideGrouped && !p.Unlisted {
+		for id, gs := range sets.leftToGroups() {
+			if m, ok := strings.CutPrefix(id, p.ID+"/"); ok {
+				if out.LeftTo == nil {
+					out.LeftTo = map[string][]string{}
+				}
+				out.LeftTo[m] = gs
+			}
+		}
+	}
 	if a := p.Account; a != nil {
 		out.Account = &accountJSON{Account: *a, Agent: a.Agent}
 		out.Account.Name, out.Account.Icon = accountLabel(p)
@@ -1832,6 +1884,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 	// Discord, Windows)
 	set := held
 	noAPI := p.NoAPIListed()
+	found := p.FoundOnBedrock()
 	fast := provider.FastCheckOf(p)
 	// the provider's, not a model's: asked once, not for each model
 	offers := provider.FastOfferable(p)
@@ -1855,6 +1908,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 	for i, id := range onKeys {
 		keyAt[id] = i
 	}
+	hasResponses := slices.Contains(out.Speaks, string(provider.Responses))
 	// each model's load over the accounts, the accounts read once
 	loadSpan := p.ModelLoadSpans(time.Now())
 	if loadSpan == nil {
@@ -1885,19 +1939,19 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			images = *m.ImageInput
 		}
 		own := images
-		said, imageSet := provider.ImageOverrideIn(set, p.ID, m.ID)
+		said, imageSet := provider.ImageOverrideIn(&set, p.ID, m.ID)
 		if imageSet {
 			images = said
 		}
-		window, listedWindow := p.WindowsIn(m, set)
-		output, listedOutput := p.ReplyLimitsIn(m, set)
+		window, listedWindow := p.WindowsIn(m, &set)
+		output, listedOutput := p.ReplyLimitsIn(m, &set)
 		j := modelJSON{ID: m.ID, Name: m.Name, Efforts: p.ListedEfforts(m), On: on, Context: window, Output: provider.OutputWithin(window, output), Listed: listedWindow, ListedOutput: provider.OutputWithin(listedWindow, listedOutput), Max: m.MaxContext, Free: m.Free, Rate: m.Rate, RateWas: m.RateWas, Tag: m.Tag, Images: images, ImageSet: imageSet, Own: own, Best: newest[m.ID], Inputs: mediaInputs(provider.InputsOf(m))}
 		j.Maker, j.Released = modelMaker(m.ID, m.Name), cmp.Or(m.Released, catalog.ReleasedOf(m.ID))
-		if levels := held.ModelEffortOverrides[ref]; len(levels) > 0 {
+		if levels := p.Sayable(m.ID, held.ModelEffortOverrides[ref]); len(levels) > 0 {
 			j.ListedEfforts, j.Efforts, j.Override = j.Efforts, slices.Clone(levels), true
 		}
 		j.FastOffered, j.Offers = held.ModelFastOffered[ref], offers
-		list, listed, free := pricer.Prices(set, m.ID)
+		list, listed, free := pricer.Prices(&set, m.ID)
 		j.Zero = !m.Free && free
 		if j.Keys, j.KeyCount = keysApart(m.Keys, onKeys, keyAt); j.KeyCount == len(j.Keys) {
 			j.KeyCount = 0
@@ -1932,10 +1986,11 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			j.Name = ref
 		} else {
 			j.Plain = m.Plain
+			j.Name = cmp.Or(m.Shown, j.Name)
 		}
 		j.Twin = on && !held.IDNames && listedNames()[strings.ToLower(cmp.Or(j.Plain, j.Name, m.ID))].Models > 1
 		if p.IsRemoteMagpie() {
-			j.By = m.By
+			j.By = cmp.Or(m.ByShown, m.By)
 			if m.RoutingGroup() {
 				// drawn first, with no maker (modelOrder)
 				j.Route, j.Maker, j.Released = true, "", ""
@@ -1952,6 +2007,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			}
 		}
 		j.NoAPI = noAPI(m.ID, apis)
+		j.Found = found[ownID]
 		j.Same = sames[ref]
 		if ownID != m.ID {
 			j.Vendor = ownID
@@ -2001,7 +2057,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 		if listed {
 			price := list
 			j.List, j.RemoteList = &price, p.RemotePriced(m.ID)
-		} else if _, said := provider.SaidBeforeDated(held, p.ID, m.ID); !said {
+		} else if _, said := provider.SaidBeforeDated(&held, p.ID, m.ID); !said {
 			if pr, ok := provider.MakerPrice(m.ID); ok {
 				price := pr
 				j.List = &price
@@ -2012,7 +2068,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			if k := p.PeakOf(m.ID); k != "" {
 				j.List.Peak = k
 			}
-		} else if pr, ok := provider.SamePriceIn(held, p.ID, m.ID); ok {
+		} else if pr, ok := provider.SamePriceIn(&held, p.ID, m.ID); ok {
 			price := pr
 			j.List = &price // the model it is the same as, beside it (#2344)
 		}
@@ -2023,8 +2079,15 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 		}
 		if len(j.Efforts) == 0 {
 			j.Efforts, j.Given = provider.Levels, true
+			// Persistent beside them where the provider has a Responses URL
+			// to say it on, or the model is one that has it: the page greys
+			// it while the model is asked on another API
+			if out.Persists && (hasResponses || provider.OffersPersistent(m.ID)) {
+				j.Efforts = givenPersistent
+			}
 		}
 		if k, ok := kept[m.ID]; ok {
+			k = p.Sayable(m.ID, k)
 			j.Kept = slices.DeleteFunc(slices.Clone(j.Efforts), func(e string) bool { return !slices.Contains(k, e) })
 		}
 		if provider.Reasonless(p.ID, m.ID) {
@@ -2180,7 +2243,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 		out.DrawIDs = append(out.DrawIDs, m.ID)
 		if held.IDNames {
 			// by its id too, as the chat models above (#8645)
-			m.Name = provider.ShownName(held, p.ID+"/"+m.ID, m.Name)
+			m.Name = provider.ShownName(&held, p.ID+"/"+m.ID, m.Name)
 		}
 		if m.Name != "" && m.Name != m.ID {
 			if out.DrawNames == nil {
@@ -2201,7 +2264,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 	for _, m := range gateway.VideomakersOf(p, func() []catalog.Model { return ls.Available }) {
 		out.FilmIDs = append(out.FilmIDs, m.ID)
 		if held.IDNames {
-			m.Name = provider.ShownName(held, p.ID+"/"+m.ID, m.Name)
+			m.Name = provider.ShownName(&held, p.ID+"/"+m.ID, m.Name)
 		}
 		if m.Name != "" && m.Name != m.ID {
 			if out.FilmNames == nil {
@@ -2290,6 +2353,14 @@ var (
 	limitNoticesUnder = gateway.LimitNoticesUnder
 )
 
+// conversationHoldOf and conversationHoldsUnder are
+// gateway.ConversationHoldOf and gateway.ConversationHoldsUnder, swapped
+// in tests.
+var (
+	conversationHoldOf     = gateway.ConversationHoldOf
+	conversationHoldsUnder = gateway.ConversationHoldsUnder
+)
+
 // keyAllowance is provider.KeyAllowance, swapped in tests.
 var keyAllowance = provider.KeyAllowance
 
@@ -2339,11 +2410,19 @@ func noticeRest(n gateway.LimitNotice) *provider.KeyRest {
 	return &provider.KeyRest{Why: n.Why, Status: n.Status, Until: n.Until, Key: n.Key, Model: n.Model, Error: n.Error, Rate: n.Rate, Notice: true, At: n.At}
 }
 
+// holdRest is a conversation its vendor refused, kept from the account or
+// key for now, as the row shows it: By "conversation", nothing resting.
+func holdRest(h gateway.Rest) *provider.KeyRest {
+	return &provider.KeyRest{Why: h.Why, Status: h.Status, Until: h.Until, Key: h.Key, By: h.By, Conversations: h.Conversations, Vendor: h.Vendor, Error: h.Error}
+}
+
 // accountRests are the rests in force of a subscription's accounts, by
 // user in lower case: an account's own (provider@user) and each of its
 // models' (provider@user/model), as the gateway keys them (restKey,
 // restID); then the rate limits and quotas whose rests ended before the
-// limit did (gateway.LimitNotice, @eachg0 on X); nil when there are none.
+// limit did (gateway.LimitNotice, @eachg0 on X), and a conversation xAI
+// refused on one, held from it for now (gateway.ConversationHoldsUnder);
+// nil when there are none.
 func accountRests(id string) map[string][]provider.KeyRest {
 	var out map[string][]provider.KeyRest
 	add := func(key string, r provider.KeyRest) {
@@ -2365,6 +2444,12 @@ func accountRests(id string) map[string][]provider.KeyRest {
 	for _, n := range limitNoticesUnder(id + "@") {
 		if !resting[n.Key] {
 			add(n.Key, *noticeRest(n))
+		}
+	}
+	for _, h := range conversationHoldsUnder(id + "@") {
+		// one that rests says so, and until when, instead
+		if !resting[h.Key] {
+			add(h.Key, *holdRest(h))
 		}
 	}
 	return out
@@ -2745,7 +2830,12 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			var first error
 			for _, id := range ids {
 				if err := provider.Delete(id); err != nil {
-					unremoved = append(unremoved, unremovedJSON{ID: id, Error: err.Error()})
+					u := unremovedJSON{ID: id, Error: err.Error()}
+					var inUse *provider.InUse
+					if errors.As(err, &inUse) {
+						u.Used = inUse.Of
+					}
+					unremoved = append(unremoved, u)
 					first = cmp.Or(first, err)
 				}
 			}
@@ -2877,6 +2967,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// WebSocket (#5781): auto, on, off, or "" for its default; a save
 			// that leaves it out keeps it
 			Socket *string `json:"socket"`
+			// DisplayName is a subscription's name of the user's own, ""
+			// for its vendor's; left out, it is kept
+			DisplayName *string `json:"displayName"`
 			// LimitRestOff is whether a quota refusal or a 429 leaves it
 			// asked as usual; a save that leaves it out keeps it
 			LimitRestOff *bool `json:"limitRestOff"`
@@ -3339,6 +3432,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				pr.NoModels = in.NoModels
 				pr.BestInFamily = in.BestInFamily
 				pr.FreeOnly = in.FreeOnly
+				pr.Delisted = in.Delisted // [] gives up the picks away (DropAway)
 				pr.ListOff = in.ListOff
 				pr.ExtraBody = in.ExtraBody
 				pr.ReplyHeaders = in.ReplyHeaders
@@ -3358,12 +3452,12 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				pr.Decisions = in.Decisions
 				// and what its editor sets beside them: how requests spread
 				// over its keys, how long a conversation stays, the one
-				// rate limited to the back, Unlisted and each key's proxy.
+				// rate limited to the back, which models are listed and each key's proxy.
 				// A decision-only preset (TypeSafe Jev) has no chat URL, so
 				// every save of its editor came here, and In order went
 				// back to Smart (fflake33 on Discord)
 				pr.Routing, pr.Affinity, pr.Sink = in.Routing, in.Affinity, in.Sink
-				pr.Unlisted = in.Unlisted
+				pr.Unlisted, pr.HideGrouped = in.Unlisted, in.HideGrouped
 				// the models unticked in its editor; a body that leaves a
 				// kind out (its editor drew without modelorder.js, whose
 				// mediaHidden sends them) keeps it, and [] clears it
@@ -3674,6 +3768,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.Socket, _ = provider.ParseSocket(*req.Socket)
 				} else if old != nil {
 					in.Socket = old.Socket
+				}
+				if req.DisplayName != nil {
+					in.DisplayName = *req.DisplayName
+				} else if old != nil {
+					in.DisplayName = old.DisplayName
 				}
 				if req.LimitRestOff != nil {
 					in.LimitRestOff = *req.LimitRestOff
@@ -3996,6 +4095,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.KeepLoginAs = old.KeepLoginAs
 					in.SwitchOnly, in.RestartApp = old.SwitchOnly, old.RestartApp       // switchonly, restartapp
 					in.AutoSwitch, in.AutoSwitchSet = old.AutoSwitch, old.AutoSwitchSet // autoswitch
+					in.SwitchNext = old.SwitchNext                                      // switchnext
 					in.PiAutoSwitch, in.PiPool = old.PiAutoSwitch, old.PiPool           // piautoswitch, pipool
 					in.CodexContinue = old.CodexContinue                                // codexcontinue
 					in.Isolated = old.Isolated                                          // isolated
@@ -4141,17 +4241,16 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			if p, err := provider.Find(in.ID); err == nil && p.Ready() && !p.Off {
 				ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 				// and each key it didn't have before is given the models
-				// its own list has, beside it (PrefillNewKeys)
+				// its own list has, in the one round of the two where the
+				// list is fetched (FetchNewKeys)
 				had := map[string]map[string]bool{in.ID: {}}
 				if old != nil {
 					for _, k := range old.KeyList() {
 						had[in.ID][k.ID] = true
 					}
 				}
-				var wg sync.WaitGroup
-				wg.Go(func() { provider.PrefillNewKeys(ctx, had, in.ID) })
 				if old == nil || old.Key != p.Key {
-					if _, err := p.Fetch(ctx); err != nil {
+					if _, err := p.FetchNewKeys(ctx, had); err != nil {
 						// a Remote magpie this computer couldn't connect
 						// to is saved all the same, and the page says
 						// what to check on its computer (remote_reach.go;
@@ -4161,7 +4260,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 						// China key at Global): the provider moves there
 						if q, at := provider.MoveToKeyPlace(ctx, *p, err); at != "" {
 							placed = at
-							q.Fetch(ctx)
+							q.FetchNewKeys(ctx, had)
 						}
 					}
 				} else {
@@ -4174,10 +4273,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 						// older than the vendor's word: asked again now,
 						// so the page and the agents have the window on
 						// this save (list_holds_window.go; qzcn2 on X)
-						p.Fetch(ctx)
+						p.FetchNewKeys(ctx, had)
+					} else {
+						provider.PrefillNewKeys(ctx, had, in.ID)
 					}
 				}
-				wg.Wait()
 				cancel()
 				// a Remote magpie just added with a key that may use all
 				// of it, the user's own hub: its MCP servers, skills and
@@ -4461,6 +4561,13 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// left to the manual pick (#8542); agy keeps its off-by-default
 			// switch (#1908)
 			if err := provider.SetAutoSwitch(in.ID, in.AutoSwitch); err != nil {
+				fail(rw, err)
+				return
+			}
+		case "switchnext":
+			// which account that move goes to: the next in order, or the
+			// one whose week resets soonest (nidhogg1024 on X)
+			if err := provider.SetSwitchNext(in.ID, in.SwitchNext); err != nil {
 				fail(rw, err)
 				return
 			}
@@ -4926,11 +5033,15 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			}
 			// the list before, for how the fetched one differs from it
 			before, had := p.ListedIDs()
+			ctx, keys := provider.CountKeysRead(ctx)
 			ms, dropped, err := ask.Refetch(ctx)
 			if err != nil {
 				// a Remote magpie not connected to: what to check there
 				fail(rw, provider.WithRemoteReachHint(ask, err))
 				return
+			}
+			if keys.Unread > 0 {
+				log.Printf("%s: %d of %d keys not read: %v", p.ID, keys.Unread, keys.Keys, keys.Err)
 			}
 			// the picks the vendor's list no longer has are gone from
 			// the saved provider: the editor takes them out of its draft
@@ -4957,9 +5068,12 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				Dropped []string `json:"dropped,omitempty"`
 				// Change is how the list differs from the one fetched
 				// before it, none on a first fetch (chen on Discord)
-				Change   *provider.ListChange `json:"change,omitempty"`
-				Provider providerJSON         `json:"provider"`
-			}{fetchedCount(*p, len(ms)), dropped, p.ListChangeSince(before, had), providerInfo(*p, agentUses(agent.Detected(), provider.GroupFinder()))})
+				Change *provider.ListChange `json:"change,omitempty"`
+				// Unread of Keys keys had no list read (#9997)
+				Unread   int          `json:"unread,omitempty"`
+				Keys     int          `json:"keys,omitempty"`
+				Provider providerJSON `json:"provider"`
+			}{fetchedCount(*p, len(ms)), dropped, p.ListChangeSince(before, had), keys.Unread, keys.Keys, providerInfo(*p, agentUses(agent.Detected(), provider.GroupFinder()))})
 			return
 		default:
 			http.NotFound(rw, r)
@@ -4983,8 +5097,14 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		// and when each window began, for the time gone by on its meter
 		// (fysly on X)
 		agent := r.URL.Query().Get("agent")
+		// those not in use may be read yet: the editor asks again, as the
+		// Usage page does
+		read, more := provider.LoginUsageParts(ctx, agent)
+		if more {
+			rw.Header().Set("X-Magpie-Reading", "1")
+		}
 		// each named as the user named its account, as the Usage page does
-		writeJSON(rw, provider.NamedBy(provider.LoginCheckins(agent, provider.WithWindowStartsOf(provider.WithCapped(provider.LoginUsageShown(ctx, agent)), usage.Clock()))))
+		writeJSON(rw, provider.NamedBy(provider.LoginCheckins(agent, provider.WithWindowStartsOf(provider.WithCapped(read), usage.Clock()))))
 	})
 	// Switching the account an agent is signed in to, among those magpie
 	// remembers, and forgetting one.
@@ -5168,8 +5288,8 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		case "add", "import", "remove", "remove-many":
 			before = keyRefs(in.ID)
 		}
-		// the keys it had, so a key added is asked for its own models
-		// (PrefillNewKeys)
+		// the keys it had, so a key added is given its own models
+		// (FetchNewKeys)
 		var held map[string]map[string]bool
 		if a := r.PathValue("action"); a == "add" || a == "import" {
 			held = provider.KeysHeld(in.ID)
@@ -5232,14 +5352,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		if a := r.PathValue("action"); a == "add" || a == "import" || a == "on" || a == "plan" {
 			if p, err := provider.Find(in.ID); err == nil && p.Ready() && !p.Off && (len(p.KeysOn()) > 1 || a == "plan") {
 				ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-				// and a key added is given the models its own list has
-				// beside it, in the same wait (Young on Discord)
-				var wg sync.WaitGroup
-				if held != nil {
-					wg.Go(func() { provider.PrefillNewKeys(ctx, held, in.ID) })
-				}
-				p.Fetch(ctx)
-				wg.Wait()
+				// and a key added is given the models its own list has, as
+				// read then (Young on Discord)
+				p.FetchNewKeys(ctx, held)
 				cancel()
 			}
 		}

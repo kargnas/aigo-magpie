@@ -65,7 +65,8 @@ func keyAllows(r *http.Request, p provider.Provider) func(model string) bool {
 	if !held {
 		return nil
 	}
-	return func(model string) bool { return modelAllowed(who, p, model) }
+	on := p // p itself, taken by the func, went to the heap for every request
+	return func(model string) bool { return modelAllowed(who, on, model) }
 }
 
 // keyListHolds is keyHolds for a list of models shown to the key: a
@@ -91,21 +92,7 @@ func spentFor(who access.Identity, p provider.Provider, model string) (access.Sp
 	if len(who.Spent) == 0 {
 		return access.SpentScope{}, false
 	}
-	ids := []string{p.ID + "/" + model}
-	if own := p.OwnModelID(model); own != model {
-		ids = append(ids, p.ID+"/"+own)
-	}
-	if local := p.ListedModelID(model); local != model {
-		ids = append(ids, p.ID+"/"+local)
-	}
-	var out access.SpentScope
-	found := false
-	for _, id := range ids {
-		if s, ok := who.SpentOn(id); ok && (!found || s.Reset.After(out.Reset)) {
-			out, found = s, true
-		}
-	}
-	return out, found
+	return who.SpentOn(p.CountedAs(model))
 }
 
 // spentRef is the spent limit a request for ref is refused by: a model's
@@ -534,16 +521,18 @@ func keyAllowed(r *http.Request, es []provider.Entry) []provider.Entry {
 // nothing stands in for it for the key (luckymanjc on Discord, 11-05: a
 // key held to every Codex model and his three accounts, his Remote
 // magpie's, was listed GPT-6-Luna alone, the one Codex model no group of
-// his listed alone). off is the list's own picks (ModelOff), nil for
-// none; a model they leave out stays out.
-func keyListed(r *http.Request, shown []provider.Entry, off func(string) bool) []provider.Entry {
-	shown = notesUntold(r, keyHeldListed(r, shown, off))
+// his listed alone). So is one its provider leaves to the groups that have it
+// (Provider.HideGrouped). agent is whose list it is, "" no agent's; off is
+// the list's own picks (ModelOff), nil for none; a model they leave out
+// stays out.
+func keyListed(r *http.Request, agent string, shown []provider.Entry, off func(string) bool) []provider.Entry {
+	shown = notesUntold(r, keyHeldListed(r, agent, shown, off))
 	// a list not made for the agent asking (CatalogOf), and what a group
 	// stood in for, still have the providers kept from it
 	if kept := provider.KeptFrom(heldAs(r)); kept != nil {
 		shown = slices.DeleteFunc(slices.Clone(shown), kept)
 	}
-	return shown
+	return keyLevelsListed(r, shown)
 }
 
 // notesUntold is shown without the user's notes on their routing groups
@@ -564,12 +553,12 @@ func notesUntold(r *http.Request, shown []provider.Entry) []provider.Entry {
 }
 
 // keyHeldListed is keyListed with the notes as they are.
-func keyHeldListed(r *http.Request, shown []provider.Entry, off func(string) bool) []provider.Entry {
+func keyHeldListed(r *http.Request, agent string, shown []provider.Entry, off func(string) bool) []provider.Entry {
 	who, held := keyListHolds(r)
 	if !held && (!withGatewayKey(r) || !provider.GroupsBound()) {
 		return shown
 	}
-	if ins := provider.GroupStandIns(); len(ins) > 0 {
+	if ins := provider.GroupStandIns(agent); len(ins) > 0 {
 		find := provider.GroupFinder()
 		given := func(id string) bool {
 			g, ms, ok := find(id)
@@ -617,7 +606,7 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 		if !members[c.p.ID+"/"+c.model] && !modelAllowed(who, c.p, c.model) {
 			continue // a model the key may not use: skipped, as before
 		}
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			held = true
 			if i < len(pl.order) {
 				w := pl.order[i]
@@ -634,17 +623,17 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 	pl.order = order
 	// nor is one held for its credits there for a reset to bring back, or
 	// one past its cap for a conversation kept strictly on it
-	gone := func(c candidate) bool {
+	gone := func(c *candidate) bool {
 		return !members[c.p.ID+"/"+c.model] && !modelAllowed(who, c.p, c.model) || !accountAllowed(who, c)
 	}
-	pl.held = slices.DeleteFunc(slices.Clone(pl.held), gone)
-	pl.capped = slices.DeleteFunc(slices.Clone(pl.capped), gone)
+	pl.held = lessThose(pl.held, gone)
+	pl.capped = lessThose(pl.capped, gone)
 	// nor one whose own list lacks the model, asked once those that list
 	// it refused the model (unlistedNext)
 	var unlisted []candidate
 	var unlistedW []Weighed
 	for i, c := range pl.unlisted {
-		if !gone(c) {
+		if !gone(&c) {
 			unlisted, unlistedW = append(unlisted, c), append(unlistedW, pl.unlistedW[i])
 		}
 	}
@@ -657,7 +646,7 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 // fingerprint — "<provider>/<ref>", told apart in lower case, as
 // accounts are. A key that lists none uses every account, as keys
 // always did.
-func accountAllowed(who access.Identity, c candidate) bool {
+func accountAllowed(who access.Identity, c *candidate) bool {
 	if len(who.Accounts) == 0 {
 		return true
 	}
@@ -730,7 +719,7 @@ func heldByGroupAt(r *http.Request, id string) *http.Request {
 // groupHeld is the name of the first of gs, routing groups a candidate is
 // reached through, held to accounts (Group.Accounts) that leave its account
 // or key out — by AllowsAccount, a gateway key's rule; "" for none.
-func groupHeld(c candidate, gs []provider.Group) string {
+func groupHeld(c *candidate, gs []provider.Group) string {
 	for _, g := range gs {
 		if len(g.Accounts) > 0 && !(access.Identity{Accounts: g.Accounts}).AllowsAccount(c.p.ID, c.p.AccountID()) {
 			return cmp.Or(g.Name, g.ID)
@@ -739,11 +728,17 @@ func groupHeld(c candidate, gs []provider.Group) string {
 	return ""
 }
 
+// onAccountOf is whether m is sent on the account or key of its provider
+// whose stable id is account: any, when it names none of its own.
+func onAccountOf(m provider.Member, account string) bool {
+	return m.Account == "" || (access.Identity{Accounts: []string{m.Account}}).AllowsAccount(m.Provider.ID, account)
+}
+
 // memberHeld is the name of g, the group m is a member of, when m names
 // an account of its own (Member.Account, EastonXvii on X) other than c's;
 // "" when it names none or c's.
-func memberHeld(c candidate, m provider.Member, g provider.Group) string {
-	if m.Account == "" || (access.Identity{Accounts: []string{m.Account}}).AllowsAccount(c.p.ID, c.p.AccountID()) {
+func memberHeld(c *candidate, m provider.Member, g provider.Group) string {
+	if onAccountOf(m, c.p.AccountID()) {
 		return ""
 	}
 	if len(m.Via) > 0 {
@@ -764,10 +759,10 @@ func memberHeld(c candidate, m provider.Member, g provider.Group) string {
 // drawing's, the decision path's).
 func allowedKey(who access.Identity, p provider.Provider, model string) (provider.Provider, bool) {
 	if p.Key == "" {
-		return p, p.Account == nil && !who.Bars(p.ID) || accountAllowed(who, candidate{p: p, model: model})
+		return p, p.Account == nil && !who.Bars(p.ID) || accountAllowed(who, &candidate{p: p, model: model})
 	}
 	for _, k := range p.KeysOn() {
-		if q := p.WithKey(k); accountAllowed(who, candidate{p: q, model: model}) {
+		if q := p.WithKey(k); accountAllowed(who, &candidate{p: q, model: model}) {
 			return q, true
 		}
 	}
@@ -785,14 +780,21 @@ func allowedKey(who access.Identity, p provider.Provider, model string) (provide
 // key may not use. A provider with no key and no account (a local ollama)
 // is itself, unless it is kept to other agents (Identity.Bars).
 func (s *Server) onKeys(r *http.Request, p provider.Provider, model, asked string) ([]candidate, int, string) {
-	cs, _, code, msg := s.onKeysPlanned(r, p, model, asked)
+	cs, _, code, msg := s.onKeysPlanned(r, p, model, asked, planned{media: true})
 	return cs, code, msg
 }
 
 // onKeysPlanned is onKeys with the plan too, its order in step with the
 // candidates and what was left out on its left, a refusal's as well: an
-// account the request pins (pinTo) is looked for in both.
-func (s *Server) onKeysPlanned(r *http.Request, p provider.Provider, model, asked string) ([]candidate, planned, int, string) {
+// account the request pins (pinTo) is looked for in both. of says what the
+// request is: a media one's, or a Skydive session's, which is weighed as
+// the chats its account answers (planFor).
+func (s *Server) onKeysPlanned(r *http.Request, p provider.Provider, model, asked string, of planned) ([]candidate, planned, int, string) {
+	if provider.StaysHere(r.Context(), p) {
+		// it works in a folder on this computer, and the agent asking
+		// isn't connected here (local_folder.go)
+		return nil, planned{}, http.StatusForbidden, provider.LocalFolderError(p, asked)
+	}
 	if p.Account == nil && p.Key == "" && len(p.BudgetsOn()) == 0 {
 		if who := access.Caller(r.Context()); who.Bars(p.ID) {
 			return nil, planned{}, http.StatusForbidden, keyAccountsError(who, asked)
@@ -800,7 +802,7 @@ func (s *Server) onKeysPlanned(r *http.Request, p provider.Provider, model, aske
 		return []candidate{{p: p, model: model, rest: p.ID}}, planned{}, 0, ""
 	}
 	q := p.Alone()
-	cs, pl := s.plan(q, model, provider.Chat)
+	cs, pl := s.planFor(q, model, provider.Chat, nil, of)
 	if len(cs) == 0 && slices.ContainsFunc(pl.left, func(w Weighed) bool { return w.Capped > 0 }) {
 		// every key held at its spend cap, or the provider at its
 		// budget (#1410): refused as a chat or a drawing is

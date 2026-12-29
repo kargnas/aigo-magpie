@@ -115,21 +115,24 @@ func (s *asideSteps) wait() {
 
 // quit ends the ask, wherever it is, and what is kept in memory.
 func (s *asideSteps) quit() {
-	asks.Lock()
-	h := held
-	asks.Unlock()
 	PricesAside(false)
-	if h != nil {
-		<-h.over
-	}
+	s.wait()
 	requestDiskSaves.Wait()
 	saveAsks()
 	asks.Lock()
-	asks.path = ""
+	asks.path, keyed = "", ""
 	asks.Unlock()
 	requestCache.Lock()
 	requestCache.root, requestCache.meta = "", ""
 	requestCache.Unlock()
+}
+
+// quitHeld quits while the ask is held at a step, and only then lets it
+// go: let go first, it could be through before the quit.
+func (s *asideSteps) quitHeld(let func()) {
+	PricesAside(false)
+	let()
+	s.quit()
 }
 
 // asideDays is how many days the ledger below has a call of each model.
@@ -246,8 +249,10 @@ func TestPricesAskedBehindThePage(t *testing.T) {
 		t.Error("asked again with nothing changed")
 	}
 	// the price gone again is a change too
+	ask = s.stopAt("ask")
 	write(2, 0)
 	asideShows(t, "while asked again", 5*asideDays, 0)
+	ask()
 	s.wait()
 	asideShows(t, "without a price again", 2*asideDays, asideDays)
 }
@@ -276,6 +281,39 @@ func TestAnUpdateThatPricesTheSameCountsNothing(t *testing.T) {
 	}
 	// a build whose rules answer otherwise is one that changed the catalog,
 	// as far as the rows go: TestFinishedDaysPricedByTheNewRules
+}
+
+// An ask is waited for until what it learned is written, not only until its
+// answers stand: a test that took it as over then had its home removed
+// under the last write.
+func TestAskIsOverOnceItIsWritten(t *testing.T) {
+	for name, change := range map[string]func(write func(plain, dated float64)){
+		"the same":      func(func(plain, dated float64)) { catalog.Build = "v0.1.2" },
+		"counted again": func(write func(plain, dated float64)) { write(2, 3) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			write := asideLedger(t)
+			s := asideOn(t)
+			asideShows(t, "at first", 2*asideDays, asideDays)
+			ask, save := s.stopAt("ask"), s.stopAt("save")
+			change(write)
+			asideShows(t, "updated", 2*asideDays, asideDays)
+			ask()
+			s.reach("save")
+			gone, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := PricesAsked(gone); err == nil {
+				t.Fatal("said to be over with its answers not written")
+			}
+			save()
+			s.wait()
+			var st catalogAsks
+			b, err := os.ReadFile(catalogAsksPath())
+			if err != nil || json.Unmarshal(b, &st) != nil || st.Checked != catalog.DiskKey() {
+				t.Fatalf("over, with these asks written: %s (%v), want them checked under %q", b, err, catalog.DiskKey())
+			}
+		})
+	}
 }
 
 // What can't be read is no answer: nothing is counted again, the build
@@ -443,13 +481,7 @@ func TestQuitWhilePricesAreAsked(t *testing.T) {
 			write(2, 3)
 			asideShows(t, "before", 2*asideDays, asideDays)
 			s.reach(step)
-			asks.Lock()
-			h := held
-			asks.Unlock()
-			PricesAside(false)
-			let()
-			<-h.over
-			s.quit()
+			s.quitHeld(let)
 			if _, holding := asideState().Asks[heldAsk]; !holding {
 				t.Fatal("the asks don't say the rows are of other answers")
 			}
@@ -470,14 +502,16 @@ func TestCatalogChangedWhileDaysAreCounted(t *testing.T) {
 	write := asideLedger(t)
 	s := asideOn(t)
 	asideShows(t, "at first", 2*asideDays, asideDays)
-	let := s.stopAt("counted")
+	counted := s.stopAt("counted")
 	write(2, 3)
 	asideShows(t, "before", 2*asideDays, asideDays)
 	s.reach("counted")
 	write(2, 4)
-	let()
+	ask := s.stopAt("ask") // the next one: it would be counted and shown too
+	counted()
 	s.reach("ask")
 	asideShows(t, "overtaken", 2*asideDays, asideDays)
+	ask()
 	s.wait()
 	asideShows(t, "the last one's", 6*asideDays, 0)
 }
@@ -489,12 +523,11 @@ func TestTheMagpieBeforeCountsOnce(t *testing.T) {
 	write := asideLedger(t)
 	s := asideOn(t)
 	asideShows(t, "at first", 2*asideDays, asideDays)
-	s.stopAt("ask")
+	let := s.stopAt("ask")
 	write(2, 3)
 	asideShows(t, "before", 2*asideDays, asideDays)
 	s.reach("ask")
-	s.free()
-	s.quit()
+	s.quitHeld(let)
 
 	t.Cleanup(func() { catalog.KeyedBy(priceKey) })
 	catalog.KeyedBy(func(key string) string { return key })

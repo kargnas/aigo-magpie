@@ -4,8 +4,8 @@
 - **Upstream repo (`upstream`)**: `https://github.com/yetone/magpie.git`
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
-- **Last synced upstream ref**: `v0.1.7309` (`9e4e7f165780e4883e8750df053c640e1d7c8681`)
-- **Latest fork release tag**: `v0.1.7309-aigo.1`
+- **Last synced upstream ref**: `v0.1.7938` (`2a446695595e15744bec7518f98a5e636ac475b2`)
+- **Latest fork release tag**: `v0.1.7938-aigo.1`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -178,3 +178,4 @@ These rules apply to every screen this fork adds or changes.
 - **2026-12-22**: Merged upstream `v0.1.7042` (`d6f224b544d2d48613c9e9dcd8c6a7697589e0ce`), tag `v0.1.7042-aigo.1`. Clean merge, no conflicts. P1/P2 patches retained. All P1/P2 tests and Linux arm64 `nogui` build passed.
 - **2026-12-22**: Fixed two saved-proxy GUI bugs on `v0.1.7042`, tag `v0.1.7042-aigo.2`: (1) added `.say` to `.saved-proxy > .who > .sub` in `internal/gui/assets/proxies.js` so proxy test results stay visible under upstream's `@media (hover: hover)` hint-clipping rule in `app.css`; (2) disambiguated `withSavedMode` with `"proxy: Saved"` in `internal/gui/assets/app.js` and `internal/gui/assets/i18n.js` so Korean shows `"저장되어 있는 것"` instead of `"저장했어요"` while keeping save-confirmation toasts as `"저장했어요"`. Drop each fix once upstream resolves it.
 - **2026-12-24**: Merged upstream `v0.1.7309` (`9e4e7f165780e4883e8750df053c640e1d7c8681`), tag `v0.1.7309-aigo.1`. Clean merge, no conflicts. P1-P4 patches retained (`yetone/magpie#11228` still open). All P1-P4 tests and Linux arm64 `nogui` build passed.
+- **2026-12-29**: Merged upstream `v0.1.7938` (`2a446695595e15744bec7518f98a5e636ac475b2`), tag `v0.1.7938-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`, keeping the P5 issued-key map across redraws). Adjusted P2/P3 in `internal/gui/assets/app.js` so the fork stays within upstream's lowered core script budget. P1-P5 patches retained. All P1-P5 verification and Linux arm64 `nogui` build passed.

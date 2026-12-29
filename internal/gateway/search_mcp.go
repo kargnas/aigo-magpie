@@ -131,9 +131,14 @@ func mcpServes(w http.ResponseWriter, r *http.Request, what, server string) bool
 // web page turned away. Each tools/call is a row of the request log
 // (callMCPTool).
 func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
-	if !mcpServes(w, r, what, server) {
-		return
+	if mcpServes(w, r, what, server) {
+		answerMCP(w, r, server, limit, call)
 	}
+}
+
+// answerMCP is serveMCP for a request already known to be one the server
+// may answer.
+func answerMCP(w http.ResponseWriter, r *http.Request, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
 	if r.Method != http.MethodPost {
 		// no stream of the server's own (GET) and no session to end (DELETE)
 		w.Header().Set("Allow", "POST")
@@ -201,7 +206,7 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		} else {
 			reply["result"] = result
 		}
-		out = append(out, reply)
+		out = append(out, untoldIn(r.Context()).rpcSaid(reply))
 	}
 	if x.streamed {
 		x.send(out[0])
@@ -215,7 +220,7 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	writeJSON(w, http.StatusOK, out[0])
+	writeReply(w, out[0])
 }
 
 // searchMCPCall answers one request: its result, or its JSON-RPC error.
@@ -236,7 +241,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 			"name":        searchMCPTool,
 			"title":       "Web search",
 			"description": t.Description,
-			"inputSchema": json.RawMessage(searchMCPSchema(settings.Shared().SearchPages())),
+			"inputSchema": json.RawMessage(searchMCPSchema(settings.Ref().SearchPages())),
 			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true},
 		}, fetchTool()}}, nil
 	case "tools/call":

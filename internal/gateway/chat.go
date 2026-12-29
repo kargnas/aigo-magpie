@@ -1159,6 +1159,7 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 	// user message carrying its result. A user message just emitted takes
 	// the text in, so two user messages never stand in a row (some
 	// models' chat templates turn them away).
+	var said growing // the user message out ends with, while it takes more in
 	toolAsUser := func(m map[string]any) {
 		text := contentText(m["content"])
 		if strings.TrimSpace(text) == "" {
@@ -1166,7 +1167,7 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 		}
 		if n := len(out); n > 0 && out[n-1]["role"] == "user" {
 			if s, ok := out[n-1]["content"].(string); ok {
-				out[n-1]["content"] = s + "\n\n" + text
+				out[n-1]["content"] = said.add(s, "\n\n", text)
 				return
 			}
 		}
@@ -1337,16 +1338,19 @@ func withoutSilentAssistants(msgs []map[string]any) ([]map[string]any, bool) {
 	}
 	out := make([]map[string]any, 0, len(msgs))
 	dropped := false
+	own := -1 // the message of out that is a copy joined onto already
+	var said growing
 	for _, m := range msgs {
 		if silentAssistant(m) {
 			dropped = true
 			continue
 		}
 		if n := len(out); dropped && n > 0 && m["role"] == "user" && out[n-1]["role"] == "user" {
-			if joined, ok := joinedUserContent(out[n-1]["content"], m["content"]); ok {
-				prev := maps.Clone(out[n-1])
-				prev["content"] = joined
-				out[n-1] = prev
+			if joined, ok := joinedUserContent(out[n-1]["content"], m["content"], &said, own == n-1); ok {
+				if own != n-1 {
+					own, out[n-1] = n-1, maps.Clone(out[n-1])
+				}
+				out[n-1]["content"] = joined
 				continue
 			}
 		}
@@ -1358,12 +1362,14 @@ func withoutSilentAssistants(msgs []map[string]any) ([]map[string]any, bool) {
 
 // joinedUserContent is two user messages' content as one: two texts with a
 // blank line between them, else the parts of the first and then the
-// second's, a text becoming a text part.
-func joinedUserContent(a, b any) (any, bool) {
+// second's, a text becoming a text part. said is where the texts are
+// joined; own says that a was made here, so its parts may be added to where
+// they are.
+func joinedUserContent(a, b any, said *growing, own bool) (any, bool) {
 	as, aText := a.(string)
 	bs, bText := b.(string)
 	if aText && bText {
-		return as + "\n\n" + bs, true
+		return said.add(as, "\n\n", bs), true
 	}
 	parts := func(c any) ([]any, bool) {
 		switch c := c.(type) {
@@ -1388,7 +1394,10 @@ func joinedUserContent(a, b any) (any, bool) {
 	if !aok || !bok {
 		return nil, false
 	}
-	return append(slices.Clip(ap), bp...), true
+	if !own {
+		ap = slices.Clip(ap)
+	}
+	return append(ap, bp...), true
 }
 
 // aiStudioHost is Google AI Studio's Gemini API, whose OpenAI-compatible
@@ -1587,6 +1596,11 @@ func aiStudioThinking(r *Request, model string) map[string]any {
 	return tc
 }
 
+// creditMost is the most credits one request is believed to have cost: a
+// figure past it is none a plan has, and a sum of two such is no number,
+// which the Usage page's answer can't be written with.
+const creditMost = 1e12
+
 type cUsage struct {
 	PromptTokens        int `json:"prompt_tokens"`
 	CompletionTokens    int `json:"completion_tokens"`
@@ -1624,26 +1638,22 @@ type cUsage struct {
 	// billed with the step and told apart as magpie_deferred (billable,
 	// never context, #9584), never added to prompt_tokens, which a client
 	// reads as how full its context is
-	MagpieDeferred *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens"`
-	} `json:"magpie_deferred,omitempty"`
+	MagpieDeferred *cCounts `json:"magpie_deferred,omitempty"`
 	// MagpieEstimated: how much of prompt_tokens and completion_tokens
 	// above a plugin estimated, because its vendor gave no count for the
 	// step yet (the Cursor plugin's tool steps with its "Estimate tool
 	// steps" option, plugins#1615): told to the client, which reads
 	// prompt_tokens as how full its context is, and never booked, as the
-	// vendor's real count comes later as a step's magpie_deferred
-	MagpieEstimated *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-	} `json:"magpie_estimated,omitempty"`
+	// vendor's real count comes later as a step's magpie_deferred.
+	// Another magpie names the cache in it too, for a plugin whose
+	// estimate has one (aUsage's Estimated). chat() leaves it out: only
+	// another magpie is told (usage_marks.go)
+	MagpieEstimated *cCounts `json:"magpie_estimated,omitempty"`
 	// MagpieCacheUnknown: a plugin's usage saying its vendor gave no cache
 	// counts, as aUsage's CacheUnknown, so the zero is not a miss: Trae's
 	// token_usage naming no cache field (yetone/magpie#3991, #3979).
-	// It is read, never told: chat() leaves it out.
+	// chat() leaves it out: only another magpie is told
+	// (usage_marks.go).
 	MagpieCacheUnknown bool `json:"magpie_cache_unknown"`
 	// MagpieSearches: how many web searches a plugin's vendor ran inside
 	// this reply (the Cursor plugin's web_search_tool_call completions,
@@ -1651,6 +1661,32 @@ type cUsage struct {
 	// Chat reply under the same name (chat(); a relayed one as it came,
 	// toldSearches): for billing only, never context, left out at zero.
 	MagpieSearches int `json:"magpie_searches"`
+}
+
+// cCounts is a private count of a reply's tokens in Chat's names (cUsage's
+// MagpieDeferred and MagpieEstimated): prompt_tokens takes in the cache.
+type cCounts struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+// usage is c as magpie counts, nil when it counts nothing.
+func (c *cCounts) usage() *Usage {
+	if c == nil || c.PromptTokens+c.CompletionTokens <= 0 {
+		return nil
+	}
+	return &Usage{Input: max(c.PromptTokens-c.CachedTokens-c.CacheWriteTokens, 0), Output: max(c.CompletionTokens, 0),
+		CacheRead: max(c.CachedTokens, 0), CacheWrite: max(c.CacheWriteTokens, 0)}
+}
+
+// chatCounts is u in Chat's names, nil when it counts nothing.
+func (u *Usage) chatCounts() *cCounts {
+	if u == nil || u.prompt()+u.Output <= 0 {
+		return nil
+	}
+	return &cCounts{PromptTokens: u.prompt(), CompletionTokens: u.Output, CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite}
 }
 
 func (u cUsage) usage() Usage {
@@ -1688,17 +1724,11 @@ func (u cUsage) counted() (Usage, bool) {
 	if out.Reasoning == 0 {
 		out.Reasoning = u.ReasoningTokens
 	}
-	if c := u.Credit; c != nil && *c >= 0 {
+	if c := u.Credit; c != nil && *c >= 0 && *c <= creditMost {
 		out.Credits = c
 	}
 	out.Counted = quotaModel(u.Quota)
-	if d := u.MagpieDeferred; d != nil && d.PromptTokens+d.CompletionTokens > 0 {
-		out.Deferred = &Usage{Input: max(d.PromptTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: d.CompletionTokens,
-			CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens}
-	}
-	if e := u.MagpieEstimated; e != nil && e.PromptTokens+e.CompletionTokens > 0 {
-		out.Estimated = &Usage{Input: max(e.PromptTokens, 0), Output: max(e.CompletionTokens, 0)}
-	}
+	out.Deferred, out.Estimated = u.MagpieDeferred.usage(), u.MagpieEstimated.usage()
 	return out, whole
 }
 
@@ -1720,6 +1750,14 @@ func (u Usage) chat() map[string]any {
 	if d := u.Deferred; d != nil && d.prompt()+d.Output > 0 {
 		out["magpie_deferred"] = map[string]any{"prompt_tokens": d.prompt(), "completion_tokens": d.Output,
 			"cached_tokens": d.CacheRead, "cache_write_tokens": d.CacheWrite}
+	}
+	if u.marked {
+		if e := u.Estimated.chatCounts(); e != nil {
+			out["magpie_estimated"] = e
+		}
+		if u.cacheUnknown {
+			out["magpie_cache_unknown"] = true
+		}
 	}
 	// the web searches that ran in this reply (Usage.searches, page
 	// fetches not among them), which Chat has no field of its own for:
@@ -1758,6 +1796,8 @@ type chatDecoder struct {
 	// could still be such a tag's start, thought is being inside one, and
 	// thoughtClose is the tag that ends it
 	lead         string
+	leads        growing // where lead is joined
+	leadBlank    int     // how much of lead, from its front, is white space
 	thought      bool
 	thoughtClose string
 	// code is where the thinking is in Markdown code, where a close tag is
@@ -1769,6 +1809,10 @@ type chatDecoder struct {
 	// close are left out of the answer, in whatever chunk they come
 	trim bool
 }
+
+// runMost is the longest run of backticks or tildes held back to see where
+// it ends.
+const runMost = 64 << 10
 
 // leadSpace is the white space a leading block of thinking may come
 // after: a relay writing Windows line ends puts "\r\n" before its <think>
@@ -1783,8 +1827,9 @@ var thoughtTags = map[string]string{"<thought>": "</thought>", "<thinking>": "</
 // <think> block of it as thinking.
 func (d *chatDecoder) text(s string, emit func(Event)) {
 	if !d.past && !d.thought {
-		d.lead += s
-		lead := strings.TrimLeft(d.lead, leadSpace)
+		d.lead = d.leads.add(d.lead, "", s)
+		lead := strings.TrimLeft(d.lead[d.leadBlank:], leadSpace)
+		d.leadBlank = len(d.lead) - len(lead)
 		for open := range thoughtTags {
 			if len(lead) < len(open) && strings.HasPrefix(open, lead) {
 				return
@@ -1806,9 +1851,11 @@ func (d *chatDecoder) text(s string, emit func(Event)) {
 	}
 	thoughtClose := d.thoughtClose
 	if d.thought {
+		// a run of markers without an end isn't waited for
+		run := len(d.lead) > runMost
 		s = d.lead + s
 		d.lead = ""
-		if i, keep := d.code.find(s, thoughtClose, false); i >= 0 {
+		if i, keep := d.code.find(s, thoughtClose, run); i >= 0 {
 			if i > 0 {
 				emit(Event{Kind: KThink, Text: s[:i]})
 			}
@@ -1959,7 +2006,7 @@ func (d *chatDecoder) end(emit func(Event)) {
 		k = KThink
 	}
 	emit(Event{Kind: k, Text: d.lead})
-	d.lead = ""
+	d.lead, d.leadBlank = "", 0
 }
 
 func (d *chatDecoder) decode(data string, emit func(Event)) error {
@@ -2022,8 +2069,8 @@ func (d *chatDecoder) decodeWhole(data string, emit func(Event)) error {
 			// its code and words, not its message alone (#9421)
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(ch.Error.Message, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 		return nil
 	}
 	if !d.started {
@@ -2329,6 +2376,7 @@ type chatEncoder struct {
 	// call's to one
 	named  map[string]nsTool
 	custom chatCustomArgs
+	marked bool // Request.marked
 	// out is the array each delta's chunk is written in, again for the
 	// next: what it is written to copies what it keeps, as a Writer does
 	out []byte
@@ -2479,6 +2527,7 @@ func (e *chatEncoder) finish() {
 	}
 	e.endCustom()
 	res := e.col.finish()
+	res.Usage.marked = e.marked
 	e.chunk(nil, stopToChat(res.Stop), nil)
 	e.chunk(nil, nil, res.Usage.chat())
 	e.w.event("", "[DONE]")

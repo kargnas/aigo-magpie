@@ -101,7 +101,9 @@ type votes struct {
 }
 
 type modelCounts struct {
-	spelt, thinks, images int
+	spelt, thinks, images, talks int
+	// is has whether the model is listed, and named as an entry's model
+	is factBits
 }
 
 func newVotes() *votes {
@@ -196,6 +198,11 @@ func (v *votes) vote(who int32, own string, by int32, x *mdModel) {
 	} else {
 		c.images--
 	}
+	if talks(x) {
+		c.talks++
+	} else {
+		c.talks--
+	}
 	if x.Modalities.Input != nil {
 		v.kinds.add(who, joined(v.joinedKinds, x.Modalities.Input, inOrder), by)
 	}
@@ -231,21 +238,21 @@ func (v *votes) wholesOf(who int32) map[int]int {
 	return out
 }
 
-// countCatalog makes of the catalog m what is known of each model by its
-// bare id, whoever serves it: images, inputs, windows and the rest. loadMu
-// is held.
-func countCatalog(m map[string]mdProvider, labFile map[string]mdModel, held *shared) {
+// count makes of c's providers what is known of each model by its bare id,
+// whoever serves it: images, inputs, windows and the rest. Nothing else
+// reads c yet.
+func (c *loadedCatalog) count(labFile map[string]mdModel, held *shared) {
+	m := c.mdev
 	v := newVotes()
-	listed = map[string]bool{}
-	canonical = map[string]bool{}
 	by := int32(0)
 	for _, p := range m {
 		by++
-		for id, x := range p.Models {
+		for id, x := range p.Models.all() {
 			who := v.entry(id)
-			listed[v.ids[who]] = true
+			v.counts[who].is |= factListed
 			if strings.Contains(x.Canonical, "/") {
-				canonical[v.ids[v.entry(x.Canonical)]] = true
+				is := v.entry(x.Canonical)
+				v.counts[is].is |= factCanonical
 			}
 			OneHourFor(id, x.Cost)
 			v.vote(who, id, by, &x)
@@ -258,11 +265,11 @@ func countCatalog(m map[string]mdProvider, labFile map[string]mdModel, held *sha
 	// changes.
 	for _, p := range m {
 		by++
-		for id, x := range p.Models {
+		for id, x := range p.Models.all() {
 			if !strings.Contains(x.Canonical, "/") {
 				continue
 			}
-			if who := v.entry(x.Canonical); !listed[v.ids[who]] {
+			if who := v.entry(x.Canonical); v.counts[who].is&factListed == 0 {
 				v.vote(who, id, by, &x)
 			}
 		}
@@ -273,72 +280,69 @@ func countCatalog(m map[string]mdProvider, labFile map[string]mdModel, held *sha
 	// account's still serves (iebb on Discord). Its lab file holds what is
 	// the model's on every host — name, window, reply limit, thinking,
 	// images — and no price. One a provider lists keeps its answers.
-	labs = map[string]mdModel{}
+	c.labs = map[string]mdModel{}
 	for id, x := range labFile {
 		who := v.entry(id)
 		b := v.ids[who]
-		if listed[b] || canonical[b] {
+		if v.counts[who].is&(factListed|factCanonical) != 0 {
 			continue
 		}
 		if x.ID == "" {
 			x.ID = id
 		}
-		if _, ok := labs[b]; !ok || id < labs[b].ID {
-			labs[b] = x
+		if _, ok := c.labs[b]; !ok || id < c.labs[b].ID {
+			c.labs[b] = x
 		}
 		by++
 		v.vote(who, b, by, &x)
 	}
-	for b := range labs {
-		listed[b] = true
+	for b := range c.labs {
+		v.counts[v.at[b]].is |= factListed
 	}
 
-	windows, wholes, outputs = map[string]int{}, map[string]map[int]int{}, map[string]int{}
-	inputs, efforts = map[string][]string{}, map[string][]string{}
-	names, dates = map[string]string{}, map[string]string{}
-	thinks, images = map[string]bool{}, map[string]bool{}
-	lists := map[string][]string{}
-	split := func(l string) []string {
+	c.at, c.facts, c.wholes = v.at, make([]modelFacts, len(v.ids)), map[string]map[int]int{}
+	t := held.models
+	lists := map[string]uint32{}
+	split := func(l string) uint32 {
 		out, ok := lists[l]
 		if !ok {
-			out = held.list(strings.Split(l, ","))
+			out = t.list(held.list(strings.Split(l, ",")))
 			lists[l] = out
 		}
 		return out
 	}
 	for i, id := range v.ids {
-		who := int32(i)
-		if w, ok := v.sizes.most(who, smaller); ok {
-			windows[id] = w
-		}
+		who, n, f := int32(i), &v.counts[i], &c.facts[i]
+		f.window, _ = v.sizes.most(who, smaller)
 		if in := v.wholesOf(who); in != nil {
-			wholes[id] = in
+			c.wholes[id] = in
 		}
-		if o, ok := v.outs.most(who, smaller); ok {
-			outputs[id] = o
-		}
+		f.output, _ = v.outs.most(who, smaller)
 		if l, _ := v.kinds.most(who, listedBefore); l != "" {
-			inputs[id] = split(l)
+			f.inputs = split(l)
 		}
 		if l, ok := v.levels.most(who, listedBefore); ok {
-			efforts[id] = split(l)
+			f.efforts = split(l)
 		}
-		if n, ok := v.named.most(who, namedBefore); ok {
-			names[id] = n
-		} else if n, ok := v.stale.most(who, namedBefore); ok {
-			names[id] = n
+		name, ok := v.named.most(who, namedBefore)
+		if !ok {
+			name, _ = v.stale.most(who, namedBefore)
 		}
-		if d, ok := v.dated.most(who, earlier); ok {
-			dates[id] = d
+		f.name = t.str(name)
+		d, _ := v.dated.most(who, earlier)
+		f.date = t.str(d)
+		f.is = n.is
+		if n.thinks > 0 {
+			f.is |= factThinks
 		}
-		if v.counts[i].thinks > 0 {
-			thinks[id] = true
+		if n.images > 0 {
+			f.is |= factImages
 		}
-		if v.counts[i].images > 0 {
-			images[id] = true
+		if n.talks < 0 {
+			f.is |= factMute
 		}
 	}
-	labMedia(inputs, labFile)
+	c.labMedia(labFile, held)
 
 	// the lab's name is its maker's, over what the providers serving the
 	// model call it: OpenAI's "o3", not a host's "OpenAI o3"; Mistral's
@@ -349,27 +353,27 @@ func countCatalog(m map[string]mdProvider, labFile map[string]mdModel, held *sha
 	// listing it: Volcengine's deepseek-v4-1-flash-261017 is "DeepSeek V4.1
 	// Flash 1017", not the lab's undated model.
 	lab := labNames(labFile)
-	normal = map[string]string{}
+	c.normal = map[string]string{}
 	for i, id := range v.ids {
 		n := v.counts[i].spelt
 		if n == 0 {
 			continue // a router's, or named and never voted
 		}
 		k := SameModel(id)
-		if was, ok := normal[k]; !ok || n > v.counts[v.at[was]].spelt || n == v.counts[v.at[was]].spelt && id < was {
-			normal[k] = id
+		if was, ok := c.normal[k]; !ok || n > v.counts[v.at[was]].spelt || n == v.counts[v.at[was]].spelt && id < was {
+			c.normal[k] = id
 		}
 		if len(lab) == 0 || snapshotted(id) {
 			continue
 		}
 		if n, ok := lab[k]; ok && n != "" {
-			if c, ok := overdated(id, n); ok {
-				n = c
+			if cut, ok := overdated(id, n); ok {
+				n = cut
 			}
-			names[id] = n
+			c.facts[i].name = t.str(n)
 		} else if ok {
-			delete(names, id)
+			c.facts[i].name = 0
 		}
 	}
-	labKinEfforts(m)
+	c.labKinEfforts()
 }

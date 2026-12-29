@@ -10,7 +10,12 @@ endif
 # A tag may hold $, ( or `, which the shell lines below would run: the
 # version keeps only what a version is spelled with.
 VERSION ?= $(or $(shell git describe --tags --always --dirty 2>/dev/null | tr -cd 'A-Za-z0-9._+-'),dev)
-LDFLAGS  = -s -w -X main.version=$(VERSION)
+# HEAPDEPTH: Go keeps every stack its heap profile sampled for good, up to
+# 128 frames each; 20 is enough to name who allocated (internal/heaprate).
+# It is read before any init and //go:debug doesn't know it, so it goes in
+# as the runtime's own default. A GODEBUG the user sets still wins.
+HEAPDEPTH = -X runtime.godebugDefault=profstackdepth=20
+LDFLAGS  = -s -w $(HEAPDEPTH) -X main.version=$(VERSION)
 TAGS     = production
 # Tags every build of the binary takes. grpcnotrace: sigstore's Rekor v2
 # client links gRPC, whose request tracing (golang.org/x/net/trace) renders
@@ -85,8 +90,8 @@ conpty-pair:
 # fetched into the module cache.
 OVERLAY = P=$$(sh build/darwin/overlay-go.sh .overlay) || exit 1; export PATH="$$P$$PATH"; [ -z "$$P" ] || unset GOROOT; F=$$(sh build/darwin/footprint-overlay.sh .overlay) || exit 1;
 
-# The desktop app's release builds link the copies of Wails and go-toast
-# build/leandeps.sh makes, through its -modfile ($$M): each leaves out a
+# The desktop app's release builds link the copy of Wails
+# build/leandeps.sh makes, through its -modfile ($$M): it leaves out a
 # call of reflect that kept every exported method in the app (~9MB on
 # Windows and macOS, TestNothingKeepsEveryMethod).
 LEANDEPS = M=$$(sh build/leandeps.sh .leandeps) || exit 1;
@@ -121,7 +126,11 @@ test-ui:
 	@test -n "$(UI_TESTS)" || { echo "no GUI tests found under internal/gui/tests" >&2; exit 1; }
 	node --test --test-concurrency=$(UI_TEST_CONCURRENCY) --test-timeout=$(UI_TEST_TIMEOUT) --test-force-exit $(UI_TESTS)
 
-# macOS bundle: menu bar app with no Dock icon (LSUIElement).
+# macOS bundle: menu bar app with no Dock icon (LSUIElement). With
+# SKYDIVE_APP=1 it has Skydive's engine in it as an app of its own, which a
+# signed magpie then starts in place of itself (skydive.OwnApp). Sign that
+# one first, with build/darwin/skydive/skydive.entitlements.
+SKYDIVE  = "magpie.app/Contents/Helpers/magpie Skydive.app"
 app: build-release
 	@rm -rf magpie.app
 	@mkdir -p magpie.app/Contents/MacOS magpie.app/Contents/Resources
@@ -130,6 +139,12 @@ app: build-release
 	@cp build/darwin/Assets.car magpie.app/Contents/Resources/Assets.car
 	@cp THIRD_PARTY_NOTICES magpie.app/Contents/Resources/THIRD_PARTY_NOTICES
 	@sed 's/@VERSION@/$(VERSION)/' build/darwin/Info.plist > magpie.app/Contents/Info.plist
+ifdef SKYDIVE_APP
+	@mkdir -p $(SKYDIVE)/Contents/MacOS $(SKYDIVE)/Contents/Resources
+	$(OVERLAY) go build $$F -trimpath -ldflags="-s -w" -o $(SKYDIVE)/Contents/MacOS/magpie-skydive ./internal/skydive/app
+	@cp build/darwin/magpie.icns $(SKYDIVE)/Contents/Resources/magpie.icns
+	@sed 's/@VERSION@/$(VERSION)/' build/darwin/skydive/Info.plist > $(SKYDIVE)/Contents/Info.plist
+endif
 	@echo "  magpie.app"
 
 icons:

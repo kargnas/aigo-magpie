@@ -502,6 +502,11 @@ func (s *Server) describeKeyed(ctx context.Context, model, src, key string) (tex
 			if persistent {
 				defer s.endSightSave()
 			}
+			defer func() {
+				if panicked("an image's description", recover()) {
+					s.sightBroke(key, e)
+				}
+			}()
 			s.see(work, e, model, src, key)
 		}()
 	}
@@ -569,6 +574,21 @@ func (s *Server) see(work context.Context, e *sight, model, src, key string) {
 	}
 	close(e.done)
 	s.sightMu.Unlock()
+	e.stop()
+}
+
+// sightBroke lets go of those waiting for e, whose description panicked.
+func (s *Server) sightBroke(key string, e *sight) {
+	s.sightMu.Lock()
+	defer s.sightMu.Unlock()
+	select {
+	case <-e.done:
+		return // it was given
+	default:
+	}
+	e.err, e.answered = errBroke, true
+	s.forgetSightLocked(key, e)
+	close(e.done)
 	e.stop()
 }
 
@@ -821,7 +841,9 @@ func (s *Server) sendVision(ctx context.Context, body []byte) (said string, cut 
 // seenBody is the body with each of its images described by model in its
 // place. An image of the latest turn that can't be described is an error:
 // the model would be asked about what it isn't given. One in an older turn
-// or a tool's result is left out, as textOnlyBody leaves it.
+// or a tool's result is left out, as textOnlyBody leaves it. What is said of
+// an image has the values covered in it put back, and body goes to a vendor
+// that was sent none of them: it is masked first (lateMasked).
 func (s *Server) seenBody(ctx context.Context, proto provider.Protocol, body []byte, model string) ([]byte, error) {
 	// the images described before a route is begun: a wait magpie knows
 	// of (unrouted.go)
@@ -863,7 +885,15 @@ func (s *Server) seenBody(ctx context.Context, proto provider.Protocol, body []b
 				return
 			}
 			defer func() { <-slots }()
+			defer func() {
+				if panicked("an image's description", recover()) {
+					results[i] = result{by: model, err: errBroke}
+				}
+			}()
 			text, by, err := s.describeKeyed(ctx, model, src, keys[i])
+			if err == nil {
+				text, err = lateMasked(ctx, text)
+			}
 			results[i] = result{text, by, err}
 		}()
 	}

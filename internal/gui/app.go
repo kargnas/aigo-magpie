@@ -152,6 +152,9 @@ type host struct {
 	panelUsedOnce sync.Once
 	// the main window placed as it was last left (placeMain), and so shown
 	placed atomic.Pointer[application.WebviewWindow]
+	// where the system put the main window, not the user (keepAt)
+	systemMu sync.Mutex
+	system   systemPlace
 
 	// the quick panel's shortcut bound now, "" for none (panelkey_app.go)
 	keyMu    sync.Mutex
@@ -526,6 +529,7 @@ func Run(version string, showMain bool, link string) error {
 				return
 			}
 			finishAgentRoutesOnQuit()
+			saveSessionsOnQuit()
 			updates.install(false)
 		},
 		// Wails exits on some webview errors; say why before it does.
@@ -770,6 +774,15 @@ func Run(version string, showMain bool, link string) error {
 	h.setTrayInBar(barIcon(h)["on"])
 	go h.lighten()
 	h.watchAlerts()
+	// settings saved elsewhere, `magpie settings set` say, reach the tray,
+	// the Dock and the fonts too (settings_follow.go)
+	keepReaching(func(ctx context.Context) {
+		select {
+		case <-h.ready: // a menu made again needs the app running
+			keepSettingsFollowed(ctx)
+		case <-ctx.Done():
+		}
+	})
 	// a double-click opens the main window where the tray tells one apart
 	// (trayDoubleClicks: Windows); its first click opened the panel, which
 	// openMain hides, and its last release is no click of its own

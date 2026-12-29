@@ -88,7 +88,8 @@ func TestIssuedKeyExpiresOnEveryRoute(t *testing.T) {
 	access.Now = func() time.Time { return old().Add(61 * time.Minute) }
 	for _, from := range []string{fromThere, fromHere} {
 		for _, rq := range [][2]string{{"POST", "/v1/chat/completions"}, {"POST", "/v1/messages"}, {"POST", "/v1/responses"}, {"GET", "/v1/models"},
-			{"GET", "/v1/magpie/usage"}, {"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/limit"}, {"GET", "/"}, {"POST", KeysPath}} {
+			{"GET", "/v1/magpie/usage"}, {"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/limit"}, {"GET", "/"}, {"POST", KeysPath},
+			{"POST", visitorRunPath + "tok/v1/messages"}, {"POST", visitorRunPath + "tok/mcp"}} {
 			body := ""
 			if rq[0] == "POST" {
 				body = chatReq
@@ -105,6 +106,52 @@ func TestIssuedKeyExpiresOnEveryRoute(t *testing.T) {
 	// a request from this computer with no key goes on as before
 	if w := keysCall(h, "POST", "/v1/chat/completions", fromHere, "", chatReq); w.Code != 200 {
 		t.Fatal("no key from here:", w.Code, w.Body.String())
+	}
+}
+
+// A key let issue got out: its owner rotates it, and the keys whoever had
+// it issued with the old value end with it, from this computer too, where
+// a key read as none would be let use everything. What the new value
+// issues goes on.
+func TestIssuedKeyEndsWhenItsIssuerIsRotatedOnEveryRoute(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	budget.Forget()
+	calls := limitedUpstream(t, 0)
+	keys, secrets := newCaller(t, "Orchestrator")
+	if _, err := access.Update("issuer-key", access.Change{Key: keys[0].ID, Issues: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := lanGuard(New().Handler())
+	issue := func(by string) access.Issued {
+		return issuedFrom(t, keysCall(h, "POST", KeysPath, fromThere, by, `{"name":"theirs","ttl":"720h"}`))
+	}
+	k := issue(secrets[0])
+	if w := keysCall(h, "POST", "/v1/chat/completions", fromThere, k.Key, chatReq); w.Code != 200 {
+		t.Fatal("an issued key's request:", w.Code, w.Body.String())
+	}
+	before := calls.Load()
+	next, err := access.Update("rotate-key", access.Change{Key: keys[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{fromThere, fromHere} {
+		for _, rq := range [][2]string{{"POST", "/v1/chat/completions"}, {"POST", "/v1/messages"}, {"GET", "/v1/models"}, {"GET", "/v1/magpie/usage"}, {"POST", KeysPath}} {
+			body := ""
+			if rq[0] == "POST" {
+				body = chatReq
+			}
+			w := keysCall(h, rq[0], rq[1], from, k.Key, body)
+			if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "rotated") {
+				t.Errorf("a key issued under a value since rotated, from %s: %s %s: %d %.200s", from, rq[0], rq[1], w.Code, w.Body.String())
+			}
+		}
+	}
+	if calls.Load() != before {
+		t.Fatal("its request reached the provider")
+	}
+	if w := keysCall(h, "POST", "/v1/chat/completions", fromThere, issue(next).Key, chatReq); w.Code != 200 {
+		t.Fatal("a key the new value issued:", w.Code, w.Body.String())
 	}
 }
 

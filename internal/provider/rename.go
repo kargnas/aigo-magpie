@@ -98,6 +98,7 @@ func Rename(from, to string) error {
 	// the vendor's list last fetched goes with it
 	os.Rename(catalog.LivePath(from), catalog.LivePath(to))
 	os.Rename(catalog.LivePath(decisionsID(from)), catalog.LivePath(decisionsID(to)))
+	os.Rename(bedrockPath(from), bedrockPath(to))
 	if err := store(f); err != nil {
 		return err
 	}
@@ -166,6 +167,9 @@ func mapModelRefs(f *file, to func(string) string, memberOnly bool) {
 		}
 		for k, m := range g.Off {
 			g.Off[k] = to(m)
+		}
+		for k, m := range g.RuleOnly {
+			g.RuleOnly[k] = to(m)
 		}
 		g.renameWeights(to)
 		g.Caps = renamedWeights(g.Caps, to)
@@ -325,6 +329,10 @@ func (r Renames) Same(o Renames) bool {
 		at(r.sites) == at(o.sites) && at(r.gone) == at(o.gone) && at(r.into) == at(o.into) &&
 		at(r.merged) == at(o.merged)
 }
+
+// Equal is whether o names every id as r does. With no providers.json each
+// read makes renames of its own, so they are never the Same.
+func (r Renames) Equal(o Renames) bool { return r.Same(o) || reflect.DeepEqual(r, o) }
 
 type gaveTo struct {
 	Until time.Time `json:"until"`

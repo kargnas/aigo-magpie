@@ -123,6 +123,10 @@ type Option struct {
 	// description in place of "routing group" (pickerNote; asterwyx on
 	// X). magpie's picker keeps Note.
 	described string
+	// vendor: its provider's own name where Group is the one the user
+	// gave it (provider.Provider.Shown), which an agent's description of
+	// the model says (pickerNote): an agent may write it into the prompt.
+	vendor string
 }
 
 // Equal reports whether o and p are the same option, every field alike:
@@ -138,7 +142,7 @@ func (o *Option) Equal(p *Option) bool {
 		o.Context == p.Context && o.Whole == p.Whole && o.Takes == p.Takes && o.Direct == p.Direct &&
 		o.Via == p.Via && o.Same == p.Same && o.Served == p.Served && o.Alias == p.Alias &&
 		o.FastFor == p.FastFor && o.Fast == p.Fast && o.OwnFast == p.OwnFast && o.FastExtra == p.FastExtra && o.UltraOK == p.UltraOK &&
-		o.Ultra == p.Ultra && o.Opens == p.Opens && o.own == p.own && o.sub == p.sub && o.described == p.described
+		o.Ultra == p.Ultra && o.Opens == p.Opens && o.own == p.own && o.sub == p.sub && o.described == p.described && o.vendor == p.vendor
 }
 
 // Field is one tunable setting of an agent. Set with an empty value puts
@@ -166,6 +170,10 @@ type Field struct {
 	// a profile sync, but no picker on the Agents page draws them (Pi's
 	// compat knobs, pi_compat.go).
 	CLI bool
+	// Wire fields only put magpie in the agent's list or take it out, and
+	// the agent starts a new session on a model of its own choosing (Pi
+	// Roam): its opened row doesn't show one under New sessions.
+	Wire bool
 	// Own fields are the user's own settings of the agent's, never
 	// magpie's wiring (Claude Code's permission mode): magpie writes one
 	// only when the user picks it, so Disconnect, Reapply and a restore
@@ -197,6 +205,10 @@ type Field struct {
 	// removed took every model of magpie's from its list (Howard on
 	// Discord). dsh's start goes back to its own and the route stays.
 	Unpick func() error
+	// Back, when set, is Set("") and then Set(v) in one write: how
+	// Disconnect puts back the value the field had before Connect. nil,
+	// it sets the one and then the other.
+	Back func(v string) error
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
@@ -231,6 +243,10 @@ type Agent struct {
 	// not: one that can't be read is why what magpie wrote isn't found
 	// (drift)
 	files []string
+	// keyed are files the agent's key to the gateway may be in, for one
+	// outside the folders of Path and files, which are looked in for it
+	// (keepKeysPrivate)
+	keyed []string
 	// Plugin is the spec of the plugin that adds this agent (plugged.go),
 	// "" for magpie's own
 	Plugin string
@@ -244,6 +260,10 @@ type Agent struct {
 	// Notice, if set, is advice worth showing after a change: agents that
 	// read their config once at start-up need a restart to see it.
 	Notice func() string
+	// Limit, if set, is a notice of what the installed version can't do
+	// with magpie, "" when there is none: said on its row, connected or
+	// not (Cursor Private Inference from 3.35.4)
+	Limit func() string
 	// UA is what the agent's User-Agent begins with, lower-case: how the
 	// gateway tells its requests from others'
 	UA []string
@@ -254,6 +274,9 @@ type Agent struct {
 	// list magpie writes into its files, magpieModels(id), where its only
 	// field puts magpie in its picker (ZCode, Pencil: #1508)
 	ListsModels bool
+	// MenuLive: it reads that list as it runs, so a change of the models
+	// picked shows without a restart (Pi Roam)
+	MenuLive bool
 	// NoNames: the agent's own list doesn't name magpie's models as
 	// Names in agents' lists says (provider.Labels): magpie hands it the
 	// models' ids alone, its format having no name for one (Goose, Hermes,
@@ -287,6 +310,9 @@ type Agent struct {
 	// kept: the endpoint, provider and model the user had. Disconnect runs
 	// it before the fields' defaults.
 	Unwire func() error
+	// whole, for an agent whose every change is one write (oneWrite), runs
+	// do, a change of several fields, as one: on the agent do is given.
+	whole func(do func(in *Agent) error) error
 	// Restore, for an agent whose files magpie copied aside before its
 	// first write (beforeMagpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.
@@ -411,7 +437,7 @@ type Agent struct {
 	// Follow, for an agent whose own picker moves its main model where
 	// magpie keeps other settings following it (Claude Code's /model and
 	// its tiers), brings those along to the model picked there. Run as the
-	// Agents page is drawn.
+	// Agents page is drawn, and for Claude Code as it asks (ClaudeCalled).
 	Follow func() error
 	// RenameRefs, for an agent whose config names magpie's models beyond
 	// its fields (omp's other roles and fallback chains), moves those names
@@ -643,7 +669,7 @@ var Running = func(patterns ...string) bool {
 		return len(patterns) > 0
 	}
 	for _, pat := range patterns {
-		if _, err := proc.Ask(context.Background(), "pgrep", "-f", pat); err == nil {
+		if ps, err := proc.Matching(context.Background(), pat); err == nil && len(ps) > 0 {
 			return true
 		}
 	}
@@ -1114,7 +1140,7 @@ func shownLabels(opts []Option) []Option {
 		if o.Ref == "" {
 			continue
 		}
-		if l := provider.ShownName(s, o.Ref, o.Label); l != o.Label {
+		if l := provider.ShownName(&s, o.Ref, o.Label); l != o.Label {
 			if out == nil {
 				out = slices.Clone(opts)
 			}
@@ -1332,6 +1358,11 @@ func atomic(a *Agent, paths ...string) *Agent {
 		if set := a.Fields[i].Set; set != nil {
 			a.Fields[i].Set = func(v string) error {
 				return edit.Atomically(func() error { return set(v) }, paths...)
+			}
+		}
+		if back := a.Fields[i].Back; back != nil {
+			a.Fields[i].Back = func(v string) error {
+				return edit.Atomically(func() error { return back(v) }, paths...)
 			}
 		}
 	}

@@ -90,12 +90,16 @@ func TestAhead(t *testing.T) {
 	if n := m.count("offer"); n != 1 {
 		t.Errorf("%d offers", n)
 	}
+	// Between the two it is ready, where what the user asks comes later than
+	// the capture is up.
 	var states []string
+	m.mu.Lock()
 	for _, n := range m.notes {
-		if n.Note == "state" {
+		if n.Note == "state" && n.State != Ready {
 			states = append(states, n.State)
 		}
 	}
+	m.mu.Unlock()
 	if !slices.Equal(slices.Compact(states), []string{Connecting, Working}) {
 		t.Errorf("it was said to be %v", states)
 	}
@@ -194,16 +198,17 @@ func TestAheadAskedAsItBreaks(t *testing.T) {
 
 // What the model was told as it connected has to be so still.
 func TestAheadOfAnother(t *testing.T) {
-	was := Config{Model: ModelDefault, Instructions: "Be brief.", Folder: "/tmp/a", Speed: Balanced}
+	was := Config{Model: ModelDefault, Display: 1, Instructions: "Be brief.", Folder: "/tmp/a", Speed: Balanced}
 	for name, c := range map[string]struct {
 		change func(*Config)
 		same   bool
 	}{
 		"the same":          {func(c *Config) {}, true},
-		"by its number":     {func(c *Config) { c.Display = 1 }, true},
+		"one that is gone":  {func(c *Config) { c.Display = 7 }, true}, // the main one for it
 		"the composer":      {func(c *Config) { c.Composer, c.Voice = []uint32{4}, true }, true},
 		"another model":     {func(c *Config) { c.Model = ModelFastest }, false},
 		"another display":   {func(c *Config) { c.Display = 2 }, false},
+		"all displays":      {func(c *Config) { c.Display = 0 }, false},
 		"other words":       {func(c *Config) { c.Instructions = "Be exact." }, false},
 		"another folder":    {func(c *Config) { c.Folder = "/tmp/b" }, false},
 		"another drawing":   {func(c *Config) { c.Drawing = []string{"none"} }, false},
@@ -365,16 +370,50 @@ func TestClientAheadWhileLive(t *testing.T) {
 	}
 }
 
+// One that ends as its offer is being written is offered to nobody: told
+// after the end, the offer had the gateway open a session no one was in.
+func TestEndsBeforeItsOffer(t *testing.T) {
+	for _, do := range []string{"ahead", "start"} {
+		p := newPlay(t)
+		ended := make(chan struct{})
+		p.wire.made = func() {
+			defer p.box.lock()()
+			p.box.looked = func() { // the offer says what there is to see
+				defer close(ended)
+				if do == "start" {
+					p.end("stop", nil)
+					return
+				}
+				p.life.Lock()
+				defer p.life.Unlock()
+				p.unused(p.Engine.ahead)
+			}
+		}
+		p.Do(Order{Do: do, Config: &Config{}})
+		<-ended
+		time.Sleep(20 * time.Millisecond)
+		if n := p.last("offer"); n.Body != "" {
+			t.Errorf("%s: offered after its end", do)
+		}
+		if n := p.last(map[string]string{"ahead": "ahead", "start": "state"}[do]); do == "ahead" && n.Note == "" || do == "start" && n.State != Ended {
+			t.Errorf("%s: its end was told as %+v", do, n)
+		}
+	}
+}
+
 // One that ended by itself leaves nothing on, and nothing is said.
 func TestClientAheadOver(t *testing.T) {
 	short(t, &aheadFor, 20*time.Millisecond)
 	d := newDuo(t)
 	d.used(10)
-	d.order(Order{Do: "ahead", Config: &Config{}})
 	d.until("the end of it", func() bool {
+		if d.offered() == 0 { // none yet, or it ended before its offer on a busy machine
+			d.order(Order{Do: "ahead", Config: &Config{}})
+			return false
+		}
 		d.Client.mu.Lock()
 		defer d.Client.mu.Unlock()
-		return d.offered() == 1 && d.over == nil
+		return d.over == nil
 	})
 	if v := d.View(); v.State != Idle || v.Error != "" {
 		t.Errorf("told %+v", v)
@@ -382,3 +421,32 @@ func TestClientAheadOver(t *testing.T) {
 }
 
 func (d *duo) offered() int { d.mu.Lock(); defer d.mu.Unlock(); return len(d.offers) }
+
+// What a session connected ahead was offered with is no longer so: that one
+// ends. One the user asked for in the same moment goes on.
+func TestClientUnasked(t *testing.T) {
+	d := newDuo(t)
+	d.order(Order{Do: "unasked"})
+	if d.spawns != 0 {
+		t.Fatal("it started the engine")
+	}
+	d.used(10)
+	d.order(Order{Do: "ahead", Config: &Config{}})
+	reads := func(want bool) func() bool {
+		return func() bool { d.Client.mu.Lock(); defer d.Client.mu.Unlock(); return (d.reading != nil) == want }
+	}
+	d.until("a reading", reads(true))
+	d.order(Order{Do: "unasked"})
+	d.until("the end of it", reads(false))
+	d.order(Order{Do: "start", Config: &Config{}})
+	d.order(Order{Do: "unasked"})
+	d.order(Order{Do: "text", Text: "open the door"})
+	d.until("another offer", func() bool { return d.offered() == 2 })
+	d.until("the task", func() bool {
+		d.wire.on.Message([]byte(`{"type":"session.created","session":{"id":"s"}}`))
+		return d.wire.texts() == "open the door"
+	})
+	if v := d.View(); !v.Live() {
+		t.Errorf("the session is %s", v.State)
+	}
+}

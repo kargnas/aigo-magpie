@@ -44,6 +44,7 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/tuidrive"
 	"github.com/yetone/magpie/internal/wslrun"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ReadyWait is how long Claude Code may take to show its prompt before
@@ -92,8 +93,6 @@ type shim struct {
 	// said is the words of the messages that reached the transcript since
 	// one was sent, to check it whole (whole.go); nil when none is
 	said []heardRow
-	// taken is the image files' paths Claude Code took as images meanwhile
-	taken []string
 	// a turn is going: from a message's row to the turn's end
 	busy bool
 
@@ -101,6 +100,12 @@ type shim struct {
 	// be pasted, made with the first; images counts them
 	images  string
 	nimages int
+
+	// began is when Claude Code was started, and pastes the texts pasted
+	// into it as one paste (paste_cache.go)
+	began    time.Time
+	pastesMu sync.Mutex
+	pastes   []string
 
 	// wsl is a Claude Code in a WSL distro (WSLEnv); nil for this
 	// machine's. wslr reads its transcript inside the distro, when
@@ -183,7 +188,7 @@ func Run(args []string) error {
 	if wsl != nil && wsl.Projects != "" {
 		s.projects = wsl.Projects
 	} else if wsl != nil {
-		dir, err := os.MkdirTemp("", "claude-wsl-")
+		dir, err := appdir.MkdirTemp("", "claude-wsl-")
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -214,19 +219,18 @@ func Run(args []string) error {
 		}
 	}
 	defer s.statusLine.drop()
+	s.began = time.Now()
 	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
 	}
-	defer s.Stop()
-	defer s.dropImages()
+	defer s.end()
 	go dropLeft()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, tuidrive.EndSignals...)
 	go func() {
 		<-sigs
-		s.Stop()
-		s.dropImages()
+		s.end()
 		s.tap.drop()
 		os.Exit(1)
 	}()
@@ -234,8 +238,7 @@ func Run(args []string) error {
 		started := time.Now()
 		t := time.AfterFunc(time.Until(by), func() {
 			s.say(os.Stderr, s.late(time.Since(started)))
-			s.Stop()
-			s.dropImages()
+			s.end()
 			s.tap.drop()
 			os.Exit(1)
 		})
@@ -260,6 +263,13 @@ func Run(args []string) error {
 		return err
 	}
 	return nil
+}
+
+// end ends Claude Code and removes the files its messages left.
+func (s *shim) end() {
+	s.Stop()
+	s.dropImages()
+	s.dropPastes()
 }
 
 // say writes, on w (the helper's stderr), why it ends, on the lines magpie
@@ -1196,7 +1206,7 @@ func (s *shim) writeImage(source, mediaType, data string) (string, error) {
 		return "", fmt.Errorf("a %s image", mediaType)
 	}
 	if s.images == "" {
-		if s.images, err = os.MkdirTemp("", imagesPrefix+strconv.Itoa(os.Getpid())+"-"); err != nil {
+		if s.images, err = appdir.MkdirTemp("", imagesPrefix+strconv.Itoa(os.Getpid())+"-"); err != nil {
 			return "", err
 		}
 	}
@@ -1258,7 +1268,7 @@ func pasteable(text string) string {
 	// shows as nothing round it is no hold either: the message is read
 	// without it, and has it after the mark.
 	t := strings.TrimFunc(text, unread)
-	if t != "" && strings.ContainsRune("/!#&", rune(t[0])) || slices.Contains(exitWords, t) {
+	if t != "" && strings.ContainsRune("/!#&", rune(t[0])) || slices.Contains(exitWords, asRead(t)) {
 		text = userMark + strings.TrimLeft(text, " \t\n")
 	}
 	return text
@@ -1328,7 +1338,7 @@ var exitWords = []string{"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
 // Such a message is pasted without its format characters (noFormat).
 func heldBare(text string) bool {
 	t := strings.TrimFunc(strings.Map(noFormat, pasteClean(text)), unread)
-	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, t)
+	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, asRead(t))
 }
 
 // noFormat drops a format character (Unicode Cf: zero-width ones, the
@@ -1375,16 +1385,64 @@ var (
 )
 
 // imageEnd is where a line, or a part of one Claude Code tries as a path,
-// ends naming an image file: Claude Code 2.1.316 reads such a line of a
-// paste as that file before it takes the paste in, so a part pasted after
-// it would be taken first. A part is cut after the name's dot, and no
-// line of a part names one.
-var imageEnd = lazyre.New(`(?i)\.(?:png|jpe?g|gif|webp)["']?(?:[ \t\n]|$)`)
+// ends naming an image file, its extension and closing quote captured:
+// Claude Code reads such a line of a paste as that file and gives the model
+// its picture. The words may be those of someone on another computer, who
+// would so be shown a file of this one, and a part pasted after it would be
+// taken first. Claude Code trims the line as JavaScript does (a no-break
+// space, a full-width one, U+FEFF), takes a pair of quotes off and a
+// backslash from before any character ("a.p\ng"), and then asks for the
+// extension (2.1.312 to 2.1.356).
+var imageEnd = lazyre.New(`(?i)(\.\\?(?:p\\?n\\?g|j\\?p\\?(?:e\\?)?g|g\\?i\\?f|w\\?e\\?b\\?p)["']?)(?:[\p{Z}\t\n\x{feff}]|$)`)
+
+// unnamed is text with every image file's name that ends a line of it, or a
+// part Claude Code tries as a path (imageEnd), followed by a space and a
+// word joiner, which shows as nothing and isn't trimmed, so none is read as
+// the file. Claude Code takes the joiner out of the message (takenOut).
+func unnamed(text string) string {
+	at := imageEnd.Regexp().FindAllStringSubmatchIndex(text, -1)
+	if at == nil {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text) + len(at)*len(joiner))
+	done := 0
+	for _, m := range at {
+		if strings.HasPrefix(text[m[3]:], joiner) {
+			continue // done already (typeText's old console)
+		}
+		b.WriteString(text[done:m[3]])
+		b.WriteString(joiner)
+		done = m[3]
+	}
+	b.WriteString(text[done:])
+	return b.String()
+}
+
+const joiner = " \u2060"
+
+// partEnd is where p, words to be pasted as one part, must end earlier for
+// Claude Code to take them as words: after the dot of an image file's name
+// that ends it (a long name with more letters after it, cut there), and
+// before the "I" or "O" of a "[I" or "[O" that ends it. Those are what a
+// terminal sends as its window gains or loses the focus: Claude Code takes
+// them off a paste's end, and a paste with nothing else in it as one of the
+// clipboard's picture, which it adds to the message on macOS and in WSL.
+func partEnd(p string) int {
+	if strings.HasSuffix(p, "[I") || strings.HasSuffix(p, "[O") {
+		return len(p) - 1
+	}
+	if m := imageEnd.Regexp().FindAllStringSubmatchIndex(p, -1); m != nil && m[len(m)-1][1] == len(p) {
+		return m[len(m)-1][0] + 1
+	}
+	return len(p)
+}
 
 // parts is text cut into the parts Claude Code takes as typed words, in
 // order: each within partUnits, partBytes and partBreaks, cut after a line
 // break, else after a space, else between characters, and never with a
-// line that ends naming an image file (imageEnd).
+// line that ends naming an image file (imageEnd) or an end Claude Code
+// takes for something else than words (partEnd).
 func parts(text string) []string {
 	cuts := map[int]bool{}
 	for _, m := range imageEnd.Regexp().FindAllStringIndex(text, -1) {
@@ -1431,6 +1489,7 @@ func parts(text string) []string {
 				space = i
 			}
 		}
+		end = start + partEnd(text[start:end])
 		out = append(out, text[start:end])
 		start = end
 	}
@@ -1465,7 +1524,8 @@ func charEnd(text string, start, i int) int {
 
 // typedSplit is a message's parts as they are written: the head and the
 // tail typed, part by part, and the middle between them as one paste, ""
-// for a message within typedHead and typedTail.
+// for a message within typedHead and typedTail. No line of the middle
+// names an image file either (unnamed).
 func typedSplit(ps []string) (head []string, middle string, tail []string) {
 	h, n := 0, 0
 	for h < len(ps) && h < typedHeadParts && n+len(ps[h]) <= typedHead {
@@ -1480,7 +1540,7 @@ func typedSplit(ps []string) (head []string, middle string, tail []string) {
 	if t == h {
 		return ps, "", nil
 	}
-	return ps[:h], strings.Join(ps[h:t], ""), ps[t:]
+	return ps[:h], unnamed(strings.Join(ps[h:t], "")), ps[t:]
 }
 
 // typeText pastes text into Claude Code's prompt as the words it takes
@@ -1490,6 +1550,11 @@ func typedSplit(ps []string) (head []string, middle string, tail []string) {
 // the tail, as any paste Claude Code may take in late. after is as for
 // shown.
 func (s *shim) typeText(text string, after int) (int, error) {
+	if tuidrive.OldConsole() {
+		// it may drop a paste's marks, and Claude Code then takes a read
+		// of over 800 characters as a paste, wherever that cuts the text
+		text = unnamed(text)
+	}
 	head, middle, tail := typedSplit(parts(text))
 	write := func(ps []string) error {
 		for i, p := range ps {
@@ -1509,6 +1574,7 @@ func (s *shim) typeText(text string, after int) (int, error) {
 		return s.shown(text, after, typedWait(len(text)))
 	}
 	s.ClearScreen()
+	s.keepPaste(middle)
 	if _, err := io.WriteString(s.Term, "\x1b[200~"+middle+"\x1b[201~"); err != nil {
 		return 0, err
 	}
@@ -1537,9 +1603,8 @@ func typedWait(n int) time.Duration {
 // and presses Enter, again while the message
 // hasn't reached the transcript: an Enter that lands while the paste is
 // still being taken in is part of it. A piece is taken in a moment after
-// it is pasted where Claude Code reads a file for it: an image's path, and
-// words with a line that names an image file ("a.jpg" in an ls), which it
-// tries as one before it takes the words. Claude Code takes any paste
+// it is pasted where Claude Code reads a file for it, an image's path
+// (words never name one: parts, unnamed). Claude Code takes any paste
 // ending as the end of pasting, so a piece pasted meanwhile that is taken
 // first lets Enter send the message without the words, and they show in
 // the prompt after it (2.1.318).
@@ -1575,7 +1640,9 @@ func (s *shim) send(pieces []piece) error {
 		} else {
 			p.text = pasteClean(p.text)
 		}
-		if i == 0 && len(pieces) == 1 && strings.TrimSpace(p.text) == "" {
+		// nothing, or nothing once Claude Code took out of it what it
+		// takes out: it has nothing to send then, and no Enter sends it
+		if i == 0 && len(pieces) == 1 && strings.TrimFunc(p.text, func(r rune) bool { return unicode.IsSpace(r) || takenOut(r) }) == "" {
 			p.text = "."
 		}
 		pasted.WriteString(p.text)
@@ -1938,7 +2005,10 @@ var textShown = lazyre.New(wrapped("[Pasted text #") + markDigits)
 // before. They are looked for in what was drawn since the paste, and at
 // the end of the prompt as the screen shows it (prompt). It returns the
 // number shown, or after where the words show as themselves. Text ""
-// waits for nothing.
+// waits for nothing, nor do words with nothing to see in them. Words the
+// prompt may draw otherwise than they were written (seenTail) are looked
+// for as they are seen too: a letter written as two characters is drawn as
+// one, and looked for as two it held each message for all of wait.
 func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if text == "" {
 		return after, nil
@@ -1950,10 +2020,14 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if r := []rune(tail); len(r) > 16 {
 		tail = string(r[len(r)-16:])
 	}
+	seen, asWritten := seenTail(text, tail)
 	shownBy := time.After(wait)
 	for {
 		if n, ok := s.textTaken(tail, after); ok {
 			return n, nil
+		}
+		if !asWritten && s.seenTaken(seen) {
+			return after, nil
 		}
 		select {
 		case <-s.Changed():
@@ -1990,6 +2064,67 @@ func (s *shim) textTaken(tail string, after int) (int, bool) {
 		return after, true
 	}
 	return 0, false
+}
+
+// seenTail is the last words of text as they are seen (seenForm), 16
+// letters at most. asWritten is whether tail, shown's, can only be drawn as
+// it is written: seen isn't worked out then.
+func seenTail(text, tail string) (seen string, asWritten bool) {
+	if !strings.ContainsFunc(tail, Unshown) && norm.NFC.IsNormalString(tail) && norm.NFC.PropertiesString(tail).BoundaryBefore() {
+		return "", true
+	}
+	// composed before its end is trimmed: an accent ending it is a letter's
+	if most := 4 << 10; len(text) > most {
+		text = strings.TrimRightFunc(text, unicode.IsSpace)
+		text = strings.ToValidUTF8(text[max(0, len(text)-most):], "")
+	}
+	text = strings.TrimRightFunc(composed(text), unread)
+	r := []rune(seenForm(text[strings.LastIndexByte(text, '\n')+1:]))
+	return string(r[max(0, len(r)-16):]), false
+}
+
+// seenForm is what is seen of text whichever way it was written, for
+// looking for it on a screen: asRead without white space, which a row's end
+// can take the place of.
+func seenForm(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unread(r) || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, composed(text))
+}
+
+// asRead is text as Claude Code may read it once it has composed it and
+// left out what shows as nothing: its letters composed, and nothing that is
+// Unshown. Only for judging and comparing: what Claude Code is given is the
+// text as written.
+func asRead(text string) string {
+	return strings.Map(func(r rune) rune {
+		if Unshown(r) {
+			return -1
+		}
+		return r
+	}, composed(text))
+}
+
+// composed is text without the characters that show as nothing, its letters
+// composed: é is one letter however it was typed (NFC). They are left out
+// first, as one between a letter and its accent keeps the two apart. Two
+// characters that only look alike stay two (NFKC would make them one).
+func composed(text string) string {
+	return norm.NFC.String(strings.Map(func(r rune) rune {
+		if r >= utf8.RuneSelf && unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
+			return -1
+		}
+		return r
+	}, text))
+}
+
+// seenTaken is whether the prompt shows words seen as seen (seenTail),
+// drawn since the paste or ending the prompt, as textTaken looks for them.
+func (s *shim) seenTaken(seen string) bool {
+	return strings.Contains(seenForm(s.Plain()), seen) || strings.HasSuffix(seenForm(s.prompt()), seen)
 }
 
 // transcript is the session's transcript, "" before Claude Code writes it.

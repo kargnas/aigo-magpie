@@ -19,6 +19,7 @@ import (
 // goes round; Within a turn, Session and Off are as they were, and so is
 // every other vendor, an Anthropic hour cache and an OpenAI key included.
 func TestRotateKeepsADeepSeekCacheAcrossTurns(t *testing.T) {
+	provider.ForgetReorders() // an earlier test's, which clocks put back below are before
 	deepseek := func(key string) candidate {
 		return candidate{p: provider.Provider{ID: "deepseek", Key: key, Chat: "https://api.deepseek.com/v1", Anthropic: "https://api.deepseek.com/anthropic", Routing: provider.Rotate}, model: "deepseek-v4-pro", rest: "deepseek"}
 	}
@@ -57,7 +58,7 @@ func TestRotateKeepsADeepSeekCacheAcrossTurns(t *testing.T) {
 		cs := []candidate{c.next, c.last}
 		pl := planned{order: []Weighed{{}, {}}}
 		_, _, _, key := affine("t", c.mode, true, false, false, false, h, provider.Anthropic, first, first, cs, pl)
-		answered(key, c.last, 1, c.u)
+		answered(key, &c.last, 1, c.u)
 		t.Cleanup(func() { sticks.Lock(); delete(sticks.m, key); sticks.Unlock() })
 		sticks.Lock()
 		st := sticks.m[key]

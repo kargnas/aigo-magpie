@@ -6,17 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -25,9 +21,8 @@ import (
 //
 // It answers to magpie alone. A debugging port on loopback is anyone's on
 // this computer, and whoever drives it reads files and sites as this user, so
-// where the system has them Chrome's messages go over two pipes that only
-// magpie holds. Chrome also ends by itself once they close, so none is left
-// if magpie is killed. Windows still has the port (#11273).
+// Chrome's messages go over two pipes that only magpie holds. Chrome also ends
+// by itself once they close, so none is left if magpie is killed.
 //
 // What is read of a page is the artifact's. A page, or an expression run in
 // it, can send the tab to any address this computer reaches: magpie's own
@@ -38,13 +33,12 @@ const (
 	cdpMaxMessage = 32 << 20
 	cdpMaxLines   = 50
 	cdpMaxLine    = 8 << 10
-	// how long a browser may take to start, and a page to have a document
-	cdpStartFor = 10 * time.Second
-	cdpPageFor  = 3 * time.Second
+	// how long a page may take to have a document
+	cdpPageFor = 3 * time.Second
 )
 
-// cdpByPipe is whether Chrome is spoken to over pipes, and not a port.
-const cdpByPipe = runtime.GOOS != "windows"
+// cdpStartFor is how long a browser may take to start; a test gives one more.
+var cdpStartFor = 20 * time.Second
 
 // errLeftArtifact is what is said of a page that isn't the artifact's.
 var errLeftArtifact = errors.New("the page went to another address, and only the artifact's own page is looked at here")
@@ -56,21 +50,8 @@ type cdpConn interface {
 	Close()
 }
 
-type cdpSocket struct{ c *websocket.Conn }
-
-func (s cdpSocket) Send(ctx context.Context, msg []byte) error {
-	return s.c.Write(ctx, websocket.MessageText, msg)
-}
-
-func (s cdpSocket) Recv(ctx context.Context) ([]byte, error) {
-	_, b, err := s.c.Read(ctx)
-	return b, err
-}
-
-func (s cdpSocket) Close() { s.c.CloseNow() }
-
-// cdpPipe is Chrome's --remote-debugging-pipe: it reads its messages on
-// descriptor 3 and writes them on 4, each ended by a zero byte.
+// cdpPipe is Chrome's --remote-debugging-pipe: it reads its messages on one
+// pipe and writes them on another, each ended by a zero byte.
 type cdpPipe struct {
 	in    *os.File // what Chrome says
 	out   *os.File // what it is told
@@ -118,6 +99,31 @@ func (p *cdpPipe) Close() {
 	p.out.Close()
 }
 
+// chromeEnds are the ends of its two pipes a browser is started with: the
+// one it is told things on and the one it answers on.
+type chromeEnds struct{ hears, says *os.File }
+
+func (e *chromeEnds) Close() {
+	e.hears.Close()
+	e.says.Close()
+}
+
+// openCDPPipes makes the pipes a browser is spoken to over, and its ends of
+// them.
+func openCDPPipes() (*cdpPipe, *chromeEnds, error) {
+	hears, told, err := newChromePipe(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	said, says, err := newChromePipe(true)
+	if err != nil {
+		hears.Close()
+		told.Close()
+		return nil, nil, err
+	}
+	return newCDPPipe(said, told), &chromeEnds{hears: hears, says: says}, nil
+}
+
 // stderrEnd keeps the end of what the browser wrote on stderr.
 type stderrEnd struct {
 	mu sync.Mutex
@@ -148,12 +154,14 @@ type headlessBrowser struct {
 	said    stderrEnd
 	page    *cdpPage
 	once    sync.Once
+	waited  sync.Once
+	over    chan struct{} // ended's
 }
 
 // startHeadlessBrowser starts bin and takes hold of its page, which is for
 // the preview at pageURL. The browser runs until Close; ctx is for the start.
 func startHeadlessBrowser(ctx context.Context, bin, pageURL string) (_ *headlessBrowser, err error) {
-	profile, err := os.MkdirTemp("", "magpie-artifact-browser-*")
+	profile, err := appdir.MkdirTemp("", "magpie-artifact-browser-*")
 	if err != nil {
 		return nil, err
 	}
@@ -166,38 +174,19 @@ func startHeadlessBrowser(ctx context.Context, bin, pageURL string) (_ *headless
 	ctx, stop := context.WithTimeout(ctx, cdpStartFor)
 	defer stop()
 
-	cmd := proc.Command(bin, previewChromeArgs(profile)...)
-	cmd.Stderr = &b.said
-	cmd.WaitDelay = 2 * time.Second
-	var conn cdpConn
-	if cdpByPipe {
-		hears, told, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		said, says, err := os.Pipe()
-		if err != nil {
-			hears.Close()
-			told.Close()
-			return nil, err
-		}
-		cmd.ExtraFiles = []*os.File{hears, says} // its 3 and 4
-		conn = newCDPPipe(said, told)
-	}
-	b.tree, err = proc.StartTree(cmd)
-	for _, its := range cmd.ExtraFiles {
-		its.Close() // the browser's alone now, so its end is seen here
-	}
+	conn, its, err := openCDPPipes()
 	if err != nil {
-		if conn != nil {
-			conn.Close()
-		}
-		return nil, fmt.Errorf("failed to start headless browser: %w", err)
+		return nil, err
 	}
-	if conn == nil {
-		if conn, err = dialCDPPort(ctx, profile); err != nil {
-			return nil, b.why(err)
-		}
+	cmd := proc.Command(bin, previewChromeArgs(profile, its.args()...)...)
+	its.give(cmd)
+	cmd.Stderr = &b.said
+	cmd.WaitDelay = proc.OutputGrace
+	b.tree, err = proc.StartTree(cmd)
+	its.Close() // the browser's alone now, so its end is seen here
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("failed to start headless browser: %w", err)
 	}
 	b.page = newCDPPage(conn, pageURL)
 	if err := b.page.attach(ctx); err != nil {
@@ -206,8 +195,37 @@ func startHeadlessBrowser(ctx context.Context, bin, pageURL string) (_ *headless
 	return b, nil
 }
 
-// why is err with what the browser said of it.
+// ended is closed once the browser has ended and what it said is read to
+// its end, or for cmd's WaitDelay. It is asked only of one that is to end.
+func (b *headlessBrowser) ended() <-chan struct{} {
+	b.waited.Do(func() {
+		b.over = make(chan struct{})
+		go func() {
+			_ = b.tree.Wait()
+			close(b.over)
+		}()
+	})
+	return b.over
+}
+
+// letGo is the error of a browser that closed its connection to magpie.
+type letGo struct{ error }
+
+func (e letGo) Unwrap() error { return e.error }
+
+// why is err with what the browser said of it, once that is read to its
+// end: the pipe of one that ends is seen closed before its last words have
+// come. One that let go of magpie is ending by itself and has a moment to;
+// any that still runs is ended here.
 func (b *headlessBrowser) why(err error) error {
+	if gone := (letGo{}); errors.As(err, &gone) {
+		select {
+		case <-b.ended():
+		case <-time.After(proc.OutputGrace):
+		}
+	}
+	b.tree.Kill()
+	<-b.ended()
 	if said := b.said.String(); said != "" {
 		return fmt.Errorf("the headless browser didn't start: %w: %s", err, said)
 	}
@@ -223,7 +241,7 @@ func (b *headlessBrowser) Close() {
 		}
 		if b.tree != nil {
 			b.tree.Kill()
-			_ = b.tree.Wait()
+			<-b.ended()
 		}
 		// a helper that is still ending can write into it as it goes
 		for range 20 {
@@ -233,55 +251,6 @@ func (b *headlessBrowser) Close() {
 			time.Sleep(100 * time.Millisecond)
 		}
 	})
-}
-
-// dialCDPPort connects to the page of a browser started with a debugging
-// port, which it writes into its profile.
-func dialCDPPort(ctx context.Context, profile string) (cdpConn, error) {
-	for {
-		if b, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort")); err == nil {
-			if port, _, ok := strings.Cut(strings.TrimSpace(string(b)), "\n"); ok && port != "" {
-				ws, err := cdpBrowserWSURL(ctx, strings.TrimSpace(port))
-				if err != nil {
-					return nil, err
-				}
-				conn, _, err := websocket.Dial(ctx, ws, nil)
-				if err != nil {
-					return nil, err
-				}
-				conn.SetReadLimit(cdpMaxMessage)
-				return cdpSocket{conn}, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-// cdpBrowserWSURL is where the browser on port is spoken to.
-func cdpBrowserWSURL(ctx context.Context, port string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/json/version", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var v struct {
-		WS string `json:"webSocketDebuggerUrl"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-		return "", err
-	}
-	if v.WS == "" {
-		return "", errors.New("it named no address to speak to it at")
-	}
-	return v.WS, nil
 }
 
 type cdpFrame struct {
@@ -325,6 +294,7 @@ func newCDPPage(conn cdpConn, pageURL string) *cdpPage {
 	p := &cdpPage{conn: conn, url: pageURL, stop: stop, ended: make(chan struct{}), waiting: map[int]chan cdpFrame{}}
 	go func() {
 		defer close(p.ended)
+		defer contained("what a page's browser says")
 		for {
 			raw, err := conn.Recv(ctx)
 			if err != nil {
@@ -449,6 +419,9 @@ func (p *cdpPage) call(ctx context.Context, method string, params any) (json.Raw
 		return nil, err
 	}
 	if err := p.conn.Send(ctx, b); err != nil {
+		if ctx.Err() == nil {
+			err = letGo{err}
+		}
 		return nil, err
 	}
 	select {
@@ -460,7 +433,7 @@ func (p *cdpPage) call(ctx context.Context, method string, params any) (json.Raw
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.ended:
-		return nil, errors.New("the browser has ended")
+		return nil, letGo{errors.New("the browser has ended")}
 	}
 }
 
@@ -495,7 +468,11 @@ func (p *cdpPage) attach(ctx context.Context) error {
 			}
 		}
 		if target == "" && !p.pause(ctx, 50*time.Millisecond) {
-			return errors.New("it has no page")
+			err := errors.New("it has no page")
+			if ctx.Err() == nil {
+				err = letGo{err}
+			}
+			return err
 		}
 	}
 	var held struct{ SessionID string }

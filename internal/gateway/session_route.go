@@ -102,6 +102,7 @@ type RouteTry struct {
 }
 
 func sessionRouteOf(r Route) SessionRoute {
+	r = r.NamedLevels()
 	out := SessionRoute{ID: r.ID, Time: r.Time, Kind: r.Kind, Asked: r.Model, AskedEffort: r.Effort, AskedTier: r.Tier, Rule: r.Rule, Nested: r.Nested,
 		Served: r.Served, Tries: []RouteTry{}, Done: r.Done, Status: r.Status, Error: r.Error, Millis: r.Millis, TTFT: r.TTFT,
 		Sent: r.Sent, Queued: r.Queued, Retried: r.Retried, Own: r.Own, Masking: r.Masking}
@@ -196,7 +197,7 @@ func toldRoute(r Route, held, redact bool) SessionRoute {
 		}
 	}
 	if redact {
-		out.redacted()
+		out = out.redacted()
 	}
 	return out
 }
@@ -214,6 +215,7 @@ func (s *Server) routeByID(w http.ResponseWriter, r *http.Request, held string) 
 		writeError(w, provider.Chat, http.StatusBadRequest, "name the route: ?id=<its id>, as a request's route_id (/v1/magpie/usage/requests) or a reply's "+routeHeader+" header says it")
 		return
 	}
+	w.Header().Set(routeHeader, strconv.FormatInt(id, 10)) // RouteAnswered
 	route, ok := s.trace.byID(id)
 	if at, err := strconv.ParseInt(q.Get("at"), 10, 64); !ok && err == nil && at > 0 {
 		route, ok = HistoryRoute(id, time.Unix(at, 0))
@@ -230,9 +232,19 @@ func (s *Server) routeByID(w http.ResponseWriter, r *http.Request, held string) 
 		out.Order, out.Left = routeSeats(route)
 	}
 	if askedRedacted(r) {
-		out.redacted()
+		out = out.redacted()
 	}
 	writeJSON(w, 200, map[string]any{"route": out})
+}
+
+// RouteAnswered is whether res, to ?id=<id>, is routeByID's own answer, a
+// 404 of its too: not another program's page, and not an older magpie's.
+// One before v0.1.7293 takes id, but not redact, so it names accounts and
+// gives a vendor's words as they came to a caller who asked for neither,
+// and it looks no further back than the day before: its answer has no such
+// header.
+func RouteAnswered(res *http.Response, id int64) bool {
+	return res.Header.Get(routeHeader) == strconv.FormatInt(id, 10)
 }
 
 // byID is a copy of the route id in the trace.

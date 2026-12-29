@@ -67,9 +67,10 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 	// turnAway is refuse before ChatGPT is asked: magpie's own
 	turnAway := func(code int, msg string) {
 		call.refused = true
+		SkydiveRecord.Add("gateway: an offer is turned away, HTTP %d", code) // msg may name an account or a key
 		refuse(code, msg)
 	}
-	if !settings.Shared().Skydive {
+	if !settings.Ref().Skydive {
 		turnAway(http.StatusForbidden, "Skydive is off in magpie: turn it on in magpie's Skydive page")
 		return
 	}
@@ -107,7 +108,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 	p, model, ok := provider.Resolve(asked)
 	if !ok || p.SkydiveURL() == "" {
 		if off, isOff := provider.SwitchedOff(asked); isOff && nameTold(r, asked) {
-			turnAway(http.StatusNotFound, switchedOff(off, asked))
+			turnAway(http.StatusNotFound, switchedOff(r, off, asked))
 			return
 		}
 		turnAway(http.StatusNotFound, "a Skydive session needs a ChatGPT account: sign one in on magpie's Providers page")
@@ -122,7 +123,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 		turnAway(st, msg)
 		return
 	}
-	tries, pl, code, msg := s.onKeysPlanned(r, p, model, asked)
+	tries, pl, code, msg := s.onKeysPlanned(r, p, model, asked, planned{})
 	seats := skydiveSeats(tries, pl.order, p.Routing)
 	keyWho, accHeld := accountHolds(r)
 	if pin := strings.TrimSpace(r.Header.Get(AccountHeader)); pin != "" {
@@ -130,7 +131,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 		_, keyHeld := keyHolds(r)
 		tries, _, code, msg = pinTo(pin, tries, pl, provider.Chat, !keyHeld && !accHeld, pinScopeOf(r))
 	} else if code == 0 && accHeld {
-		tries = slices.DeleteFunc(tries, func(c candidate) bool { return !accountAllowed(keyWho, c) })
+		tries = lessThose(tries, func(c *candidate) bool { return !accountAllowed(keyWho, c) })
 		if len(tries) == 0 {
 			code, msg = http.StatusForbidden, keyAccountsError(keyWho, asked)
 		}
@@ -140,9 +141,11 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// of those resting, only the one back soonest (#1799)
-	tries = skydiveOrder(probeOne(tries), seats, skydiveTakesTurns(p.Routing))
+	tries, left := probeLeft(tries)
+	tries = skydiveOrder(tries, seats, skydiveTakesTurns(p.Routing))
 
-	side := s.beginSide(r, start, asked, tries[0].p.ID, nil)
+	side := s.sideFor(r, Route{Time: start, Model: asked, Provider: tries[0].p.ID, Skydive: true})
+	side.seats(seatsOf(slices.Concat(tries, left), pl.order))
 	call.Route = side.id()
 	var skipped []string
 	for i, c := range tries {
@@ -153,6 +156,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 		if err != nil { // magpie's own: this account isn't asked
 			st := skydiveRefusal(err)
 			side.end(c.p, c.model, st, err, Usage{})
+			SkydiveRecord.Add("gateway: no session is opened, HTTP %d", st)
 			call.Fallback, call.refused = strings.Join(skipped, "; "), i == 0
 			refuse(st, err.Error())
 			return
@@ -167,13 +171,14 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		tried(ans.status, err)
+		skydiveTried(i+1, len(tries), ans.status, time.Since(start), err)
 		if err != nil && i < len(tries)-1 && r.Context().Err() == nil && skydiveNext(ans.status) {
 			skipped = append(skipped, c.label()+": "+err.Error())
-			skydiveMoved(tries[i+1], tries[:i+1])
+			skydiveMoved(&tries[i+1], tries[:i+1])
 			continue
 		}
 		if err == nil {
-			servedSideKey(c)
+			servedSideKey(&c)
 			if ans.body, err = sess.answer(ans.body); err != nil {
 				ans.status = http.StatusBadGateway
 			} else if sess.bridge != nil {
@@ -296,7 +301,7 @@ func skydiveOrder(cs []candidate, seats map[string]skydiveSeat, turns bool) []ca
 	last := map[string]time.Time{}
 	if turns {
 		for _, c := range cs {
-			if st, ok := stickOf(skydiveTurnKey(c)); ok {
+			if st, ok := stickOf(skydiveTurnKey(&c)); ok {
 				last[c.who()] = st.at
 			}
 		}
@@ -320,9 +325,9 @@ func skydiveOrder(cs []candidate, seats map[string]skydiveSeat, turns bool) []ca
 // skydiveMoved notes that an offer refused by the accounts asked goes on
 // to next. The refused have had their turn after it: one ChatGPT keeps
 // refusing would otherwise be first in line every time.
-func skydiveMoved(next candidate, refused []candidate) {
+func skydiveMoved(next *candidate, refused []candidate) {
 	sticks.Lock()
-	skydiveTook(append([]candidate{next}, refused...)...)
+	skydiveTook(append([]candidate{*next}, refused...)...)
 	sticks.Unlock()
 	noteSticks()
 }
@@ -338,7 +343,7 @@ func skydiveTook(cs ...candidate) {
 		}
 	}
 	for i, c := range cs {
-		sticks.m[skydiveTurnKey(c)] = stick{rest: c.rest, who: c.who(), model: c.model, at: at.Add(time.Duration(i)), pin: pinOf(c.p)}
+		keepStick(skydiveTurnKey(&c), stick{rest: c.rest, who: c.who(), model: c.model, at: at.Add(time.Duration(i)), pin: pinOf(c.p)}, at)
 	}
 }
 
@@ -346,7 +351,7 @@ func skydiveTook(cs ...candidate) {
 // both models take from one allowance.
 const skydiveTurnScope = "codex/skydive|"
 
-func skydiveTurnKey(c candidate) string { return skydiveTurnScope + c.who() }
+func skydiveTurnKey(c *candidate) string { return skydiveTurnScope + c.who() }
 
 // skydiveTakesTurns says whether, routed so, accounts alike take turns at
 // a session: those routings that spread conversations (spreadsSessions),
@@ -387,6 +392,11 @@ type skydiveReply struct {
 	body   []byte
 }
 
+// skydiveVersion is the version of ChatGPT's own Skydive whose protocol
+// internal/skydive speaks. OpenAI goes by it, not by the offer alone, for what
+// the model may ask of the client.
+const skydiveVersion = "26.1217.1002610"
+
 // skydiveOffer sends the client's offer, as it wrote it, on p's account.
 func (s *Server) skydiveOffer(ctx context.Context, p provider.Provider, model string, body []byte) (skydiveReply, error) {
 	to := p.SkydiveURL()
@@ -404,7 +414,9 @@ func (s *Server) skydiveOffer(ctx context.Context, p provider.Provider, model st
 		return skydiveReply{status: http.StatusBadGateway}, err
 	}
 	// the account's sign-in alone, of all a Codex request is signed with:
-	// this isn't one, and it passes for no client of OpenAI's
+	// this isn't one. What asks is said to be no app of OpenAI's; the version
+	// says which of the protocol's features it knows, and without one the
+	// model isn't given those the offer names since (computer.inspect)
 	h := http.Header{}
 	for _, k := range []string{"Authorization", "Chatgpt-Account-Id"} {
 		if v := req.Header.Get(k); v != "" {
@@ -414,6 +426,7 @@ func (s *Server) skydiveOffer(ctx context.Context, p provider.Provider, model st
 	h.Set("Content-Type", "application/json")
 	h.Set("User-Agent", "skydive-client/1.0")
 	h.Set("X-Skydive-Preview", "1")
+	h.Set("OAI-Client-Version", skydiveVersion)
 	req.Header = h
 
 	var res *http.Response
