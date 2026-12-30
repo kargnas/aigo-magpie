@@ -26,8 +26,9 @@ func newStartTurns() *startTurns {
 	return &startTurns{most: min(max(runtime.GOMAXPROCS(0)/2, 1), 4)}
 }
 
-// take waits for a turn as long as ctx lasts. waiting is called when there is none yet.
-func (s *startTurns) take(ctx context.Context, waiting func()) (func(), error) {
+// take waits for a turn as long as ctx lasts, and returns what gives it back, told whether the start came up. waiting is
+// called when there is no turn yet.
+func (s *startTurns) take(ctx context.Context, waiting func()) (func(up bool), error) {
 	turn := make(chan struct{})
 	s.mu.Lock()
 	s.line = append(s.line, turn)
@@ -55,11 +56,11 @@ func (s *startTurns) take(ctx context.Context, waiting func()) (func(), error) {
 	return nil, ctx.Err()
 }
 
-func (s *startTurns) release(began time.Time) func() {
-	return func() {
+func (s *startTurns) release(began time.Time) func(up bool) {
+	return func(up bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.quick = time.Since(began) < startQuick
+		s.quick = (up || s.quick) && time.Since(began) < startQuick
 		s.going--
 		s.next()
 	}

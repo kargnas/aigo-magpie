@@ -727,11 +727,11 @@ Code made it. At load it writes
 replace.
 
 The helper reads the file every time round the tail loop, and tells each
-event as `-p` does: a `stream_event` line. The loop goes round as Claude
-Code or the tap writes (`wrote`, the system's file events), and every 10ms
-while a stream is open and 50ms otherwise where the system can't tell, as
-for a Claude Code in WSL. Looking alone passed the first words of a reply
-on up to 50ms late. `TestAIGOReplyIsReadAsItIsWritten` holds it. Order is kept two ways:
+event as `-p` does: a `stream_event` line. The loop goes round every 10ms
+while a stream is open and every 50ms otherwise, and at once as Claude Code
+or the tap writes (`wrote`, the system's file events; there are none for a
+Claude Code in WSL). Looking alone passed the first words of a reply on up
+to 50ms late. `TestAIGOReplyIsReadAsItIsWritten` holds it. Order is kept two ways:
 
 - Before an assistant message `X` from the transcript is told,
   `tap.before` waits up to 1s (`tapWait`) for a stream with no
@@ -1755,7 +1755,7 @@ twice 45s (sowhynot). `TestClaudeTUINoPromptNotTriedAgain` holds both.
 Interactive starts take turns (`tuiStarts`): six at once on a slow machine
 all came up too late, each was answered 502, and the retries started the
 pile again (#5579). One goes at a time until one has come up within 1.5s
-(`startQuick`). Then as many go at once as there are pairs of CPUs, four at
+(`startQuick`); one that failed doesn't count. Then as many go at once as there are pairs of CPUs, four at
 most, until one takes longer (`startTurns` in
 `internal/gateway/aigo_starts.go`). In one line whatever the machine, the
 fifth of five subagents started together waited for the four before it.
@@ -2378,10 +2378,12 @@ conversation. Tool results that find no run waiting add what became of
 the run that made the calls ("the run that made the calls ended …",
 `whyCallsLost`, from `b.lostCalls`, which `removeRun` fills with the calls
 the run waited on and the results it was last handed). They wait up to
-half a second for the run only while one that told the client those calls
-may still be about to make them (`mayStillCall`): after a restart, or a
-reply given up on, there is none, and the new run starts at once
-(`TestAIGOResultsNoRunCalledForGoOnAtOnce`). Tool results a
+half a second for the run only while it can help (`waitHelps`): a run that
+told the client those calls may still be about to make them, or, where
+another request brought the results first, the calls' session line isn't
+read yet, which a branch starts from. After a restart, or a reply given up
+on, there is neither, and the new run starts at once
+(`TestAIGOResultsWaitOnlyWhereItHelps`). Tool results a
 waiting run can't take (its safeguards can't be set, or it isn't
 waiting on those calls) end it with `abortFor`, and the log says why:
 "tool results process expired: <why>", where it said "process expired"

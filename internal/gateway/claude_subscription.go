@@ -1499,7 +1499,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	// the interactive mode's start takes its turn (tuiStarts); held till
 	// this run has been started and answered, and given back however this
 	// goes
-	turn := func() {}
+	turn, up := func(bool) {}, false
 	if tui {
 		release, err := tuiStartTurn(ctx, "a Claude Code run on "+model)
 		if err != nil {
@@ -1508,7 +1508,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		}
 		turn = release
 	}
-	defer turn()
+	defer func() { turn(up) }()
 	// the caller's message goes as text only, by a rule in -p's settings
 	// and by its words (callerWords), or by its words alone: for every
 	// caller, one on this computer included, as what comes through a tunnel
@@ -1737,6 +1737,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			}
 			return nil, nil, err
 		}
+		up = true
 	}
 	if err := run.setSafeguards(req); err != nil {
 		run.abort()
@@ -1791,7 +1792,7 @@ var claudeTUIHelper string
 var tuiStarts = newStartTurns()
 
 // tuiStartTurn takes a start's turn, waiting as long as ctx lasts.
-func tuiStartTurn(ctx context.Context, what string) (func(), error) {
+func tuiStartTurn(ctx context.Context, what string) (func(up bool), error) {
 	var began time.Time
 	release, err := tuiStarts.take(ctx, func() {
 		began = time.Now()
@@ -7733,7 +7734,7 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			return run, named, byRemap
 		}
 		why = w
-		if !b.mayStillCall(calls, fresh) {
+		if !b.waitHelps(calls, fresh) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)

@@ -182,12 +182,12 @@ These rules apply to every screen this fork adds or changes.
   - `internal/claudetui/aigo_wrote.go` (`wrote`, whose ticks wake `tail`)
   - `internal/claudetui/tui.go` (`ready` waits `inputSettle` only for a run with no tool server; `send` takes the Enter that `typeText` typed as its first)
   - `internal/gateway/aigo_starts.go` (`startTurns`, which `tuiStartTurn` in `internal/gateway/claude_subscription.go` asks)
-  - `internal/gateway/aigo_uncalled.go` (`mayStillCall`, which `match` in `internal/gateway/claude_subscription.go` asks before it waits)
-  - Tests: `internal/tuitools/aigo_taken_test.go`, `internal/claudetui/aigo_waits_test.go`, `internal/gateway/aigo_starts_test.go`, `internal/gateway/aigo_uncalled_test.go`
+  - `internal/gateway/aigo_results.go` (`waitHelps`, which `match` in `internal/gateway/claude_subscription.go` asks before it waits)
+  - Tests: `internal/tuitools/aigo_taken_test.go`, `internal/claudetui/aigo_waits_test.go`, `internal/gateway/aigo_starts_test.go`, `internal/gateway/aigo_results_test.go`
 - **Upstream search (2026-12-30)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `first token claude tui wait`, `tools listed 300ms prompt`, `Enter paste wait claude interactive`, `claude-tui-helper latency`, `tools/list_changed first message`, `time to first token subscription`, `interactive start takes its turn parallel subagents` and `claude waits for another interactive start` (0 each). Issue #10480 reports the delay and is open with no fix.
 - **Verify**:
   - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestAIGO' ./internal/claudetui/ ./internal/tuitools/` → `ok` for both
-  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOQuickStartsGoTogether|TestAIGOStartGivenUpLeavesTheLine|TestAIGOResultsNoRunCalledForGoOnAtOnce|TestClaudeTUIStartsTakeTurns)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOQuickStartsGoTogether|TestAIGOStartGivenUpLeavesTheLine|TestAIGOOnlyAStartThatCameUpIsQuick|TestAIGOResultsWaitOnlyWhereItHelps|TestClaudeTUIStartsTakeTurns)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
 ## Sync History
