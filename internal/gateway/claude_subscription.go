@@ -9350,7 +9350,7 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 // the plan has left, may be spent (provider.ClaudeExtraHeld). Otherwise
 // it goes at the usual speed.
 func claudeRunsFast(req *Request, p provider.Provider, model string) bool {
-	if !req.Fast || !provider.ClaudeFast(p.OwnModelID(model)) {
+	if !req.Fast || !provider.FastExtra(p, model) {
 		return false
 	}
 	user := ""

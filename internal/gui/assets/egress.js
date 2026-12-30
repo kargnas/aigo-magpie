@@ -136,4 +136,5 @@ window.egressRows = (list, s, keep) => {
   list.querySelectorAll("#claudeWayOutRow, #claudeRegionRow, #claudeWaysOutRow").forEach((e) => e.remove());
   list.append(wayOutRow(), holdRow(s, keep), waysOutRow(s, keep));
   if (list.closest(".prov-prefs")) wayOutShown();
+  import("./aigomark.js").then(() => aigoMark($("#claudeExtraRow .name"), t("Added for AIGO, where no request may cost more than the plan by what it asks for. A Claude account's fast mode is always billed as extra usage, so magpie neither offers it nor runs it, whatever this setting says: a request that asks for it is answered at the usual speed. Without this, magpie would run it fast and Anthropic would bill the extra usage")), () => {});
 };

@@ -180,7 +180,7 @@ func (c FastCheck) Can(p Provider, model string) bool {
 // none (ClaudeExtraHeld). The GUI says so wherever the model is switched
 // fast (k0255947 on X).
 func FastExtra(p Provider, model string) bool {
-	return p.Account != nil && p.Account.Agent == "claude" && ClaudeFast(p.OwnModelID(model))
+	return accountFast.Load() && p.Account != nil && p.Account.Agent == "claude" && ClaudeFast(p.OwnModelID(model))
 }
 
 // listedFast is CanFast by what magpie knows of the vendor alone, asked by
@@ -233,7 +233,7 @@ func listedFast(p Provider, model string) bool {
 			// Claude Code's own fast mode (its /fast, fastMode in its
 			// settings), which Anthropic bills to the account's usage
 			// credits, never its plan (code.claude.com/docs/en/fast-mode)
-			return ClaudeFast(own)
+			return FastExtra(p, model)
 		case "codex":
 			return strings.HasPrefix(own, "gpt-")
 		case ChatGPTAPIID:

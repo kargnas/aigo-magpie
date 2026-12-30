@@ -93,6 +93,7 @@ func fastStarts(t *testing.T, log string) (fast []bool, lines []string) {
 // told so as Claude Code's SDK tells it (apply_flag_settings), and one
 // asking fast again turns it back on.
 func TestClaudeRunGoesFast(t *testing.T) {
+	t.Cleanup(provider.AccountFastForTest())
 	log := fastClaude(t)
 	s := New()
 	t.Cleanup(s.subscription.abortAll)
@@ -146,6 +147,7 @@ func TestClaudeRunGoesFast(t *testing.T) {
 // what Anthropic bills fast mode to on a subscription. An OpenAI client's
 // service_tier "priority" (Codex's Fast) is asked fast as speed "fast" is.
 func TestClaudeRunFastOnlyWhereItCan(t *testing.T) {
+	t.Cleanup(provider.AccountFastForTest())
 	cases := []struct {
 		name, model   string
 		fast, noExtra bool
@@ -191,6 +193,7 @@ func TestClaudeRunFastOnlyWhereItCan(t *testing.T) {
 // fast after one that didn't lets its run go, and the next starts in
 // fast mode.
 func TestClaudeTUIRunGoesFast(t *testing.T) {
+	t.Cleanup(provider.AccountFastForTest())
 	log := guardClaude(t)
 	s := guardServer(t)
 	turn := func(conv string, fast bool) string {
@@ -213,6 +216,7 @@ func TestClaudeTUIRunGoesFast(t *testing.T) {
 // the trace and the log say it went fast; switched back, it goes at the
 // usual speed.
 func TestClaudeFastPick(t *testing.T) {
+	t.Cleanup(provider.AccountFastForTest())
 	claudeSubscriptionFirstSays(t, "")
 	log := fastClaude(t)
 	s := New()
