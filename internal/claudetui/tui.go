@@ -67,10 +67,12 @@ var (
 	// be listened to, and how often tail looks at what Claude Code wrote
 	inputSettle = 300 * time.Millisecond
 	tailLook    = 50 * time.Millisecond
-	// how long after a message shows in the prompt Enter is pressed: the
-	// first time for one with an image, again for one of words alone
-	// (enterBehind)
+	// how long after a message with an image shows in the prompt Enter is
+	// pressed, and how long after one of words alone does it is pressed
+	// again (enterBehind) with no row of it: a new session's first row
+	// comes about 170ms after the message
 	enterSettle = 150 * time.Millisecond
+	enterAgain  = 500 * time.Millisecond
 )
 
 type shim struct {
@@ -1681,7 +1683,7 @@ func (s *shim) send(pieces []piece) error {
 	for try := 0; try < tries; try++ {
 		by := time.After(sentWait)
 		if entered && try == 0 {
-			by = time.After(enterSettle)
+			by = time.After(enterAgain)
 		} else if _, err := io.WriteString(s.Term, "\r"); err != nil {
 			return err
 		}

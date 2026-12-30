@@ -1267,8 +1267,8 @@ sent as before, its Enter pressed 150ms after the prompt shows it
 (`enterSettle`): Claude Code reads the image's file meanwhile, and drops
 an Enter that comes then.
 
-With no row 150ms after the prompt shows the words, `send` presses Enter
-again, then `sentWait` (3s) apart until a row of the
+With no row 500ms after the prompt shows the words (`enterAgain`), `send`
+presses Enter again, then `sentWait` (3s) apart until a row of the
 message reaches the transcript. An Enter that lands while Claude Code
 still takes the paste in is part of it, so the number of Enters grows
 with the message: 15 (45s) and one more for every 24KB, a second for

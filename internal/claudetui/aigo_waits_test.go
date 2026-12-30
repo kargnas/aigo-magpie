@@ -18,7 +18,7 @@ func init() {
 		return
 	}
 	for name := range strings.SplitSeq(os.Getenv("AIGO_WAITS"), ",") {
-		if wait, ok := map[string]*time.Duration{"input": &inputSettle, "enter": &enterSettle, "sent": &sentWait, "look": &tailLook}[name]; ok {
+		if wait, ok := map[string]*time.Duration{"input": &inputSettle, "enter": &enterAgain, "sent": &sentWait, "look": &tailLook}[name]; ok {
 			*wait = time.Minute
 		}
 	}
