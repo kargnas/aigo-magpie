@@ -2377,7 +2377,11 @@ and why: `endWhy`, set by
 conversation. Tool results that find no run waiting add what became of
 the run that made the calls ("the run that made the calls ended …",
 `whyCallsLost`, from `b.lostCalls`, which `removeRun` fills with the calls
-the run waited on and the results it was last handed). Tool results a
+the run waited on and the results it was last handed). They wait up to
+half a second for the run only while one that told the client those calls
+may still be about to make them (`mayStillCall`): after a restart, or a
+reply given up on, there is none, and the new run starts at once
+(`TestAIGOResultsNoRunCalledForGoOnAtOnce`). Tool results a
 waiting run can't take (its safeguards can't be set, or it isn't
 waiting on those calls) end it with `abortFor`, and the log says why:
 "tool results process expired: <why>", where it said "process expired"

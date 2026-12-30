@@ -7733,6 +7733,9 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			return run, named, byRemap
 		}
 		why = w
+		if !b.mayStillCall(calls, fresh) {
+			break
+		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	return nil, nil, why

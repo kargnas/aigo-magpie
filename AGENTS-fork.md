@@ -5,7 +5,7 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`)
-- **Latest fork release tag**: `v0.1.8055-aigo.1`
+- **Latest fork release tag**: `v0.1.8055-aigo.2`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -172,8 +172,8 @@ These rules apply to every screen this fork adds or changes.
   - `go test -tags nogui -count=1 -run TestAIGOKeyLastUsed ./internal/budget` → `ok github.com/yetone/magpie/internal/budget`
 
 ### P7 — A Claude Code Run's Turn Goes as Soon as It Can
-- **Purpose & retention**: Magpie waited fixed times on each turn that a Claude Code run answers, about 0.65s on a new conversation and 0.2s on each later turn, and a long task pays the second one on every turn. The first message now goes once Claude Code has shown that it can use the tools, Enter goes right behind the words, and a reply is passed on as it is written. Drop when upstream has no fixed waits left there ([yetone/magpie#10480](https://github.com/yetone/magpie/issues/10480)).
-- **Why the fork**: the waits are in the helper that types into Claude Code. No setting, management route or plugin reaches them.
+- **Purpose & retention**: Magpie waited fixed times on each turn that a Claude Code run answers, about 0.65s on a new conversation and 0.2s on each later turn, and a long task pays the second one on every turn. The first message now goes once Claude Code has shown that it can use the tools, Enter goes right behind the words, and a reply is passed on as it is written. Conversations that start together went one after another, so the fifth waited for four starts; where starts are quick, up to four now go at once. Tool results that no run can be waiting for, as after a restart, start a new run at once instead of half a second later. Drop when upstream has no fixed waits left there ([yetone/magpie#10480](https://github.com/yetone/magpie/issues/10480)).
+- **Why the fork**: the waits are in the helper that types into Claude Code and in the gateway that starts it. No setting, management route or plugin reaches them.
 - **Why a Magpie screen**: no screen.
 - **AIGO mark**: none. It repairs a delay that any Magpie has.
 - **Entrypoints & implementation**:
@@ -181,10 +181,13 @@ These rules apply to every screen this fork adds or changes.
   - `internal/claudetui/aigo_enter.go` (`enterBehind`, called from `typeText`; `sent`, asked in `send` and `shown`)
   - `internal/claudetui/aigo_wrote.go` (`wrote`, whose ticks wake `tail`)
   - `internal/claudetui/tui.go` (`ready` waits `inputSettle` only for a run with no tool server; `send` takes the Enter that `typeText` typed as its first)
-  - Tests: `internal/tuitools/aigo_taken_test.go`, `internal/claudetui/aigo_waits_test.go`
-- **Upstream search (2026-12-30)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `first token claude tui wait`, `tools listed 300ms prompt`, `Enter paste wait claude interactive`, `claude-tui-helper latency`, `tools/list_changed first message` and `time to first token subscription` (0 each). Issue #10480 reports the delay and is open with no fix.
+  - `internal/gateway/aigo_starts.go` (`startTurns`, which `tuiStartTurn` in `internal/gateway/claude_subscription.go` asks)
+  - `internal/gateway/aigo_uncalled.go` (`mayStillCall`, which `match` in `internal/gateway/claude_subscription.go` asks before it waits)
+  - Tests: `internal/tuitools/aigo_taken_test.go`, `internal/claudetui/aigo_waits_test.go`, `internal/gateway/aigo_starts_test.go`, `internal/gateway/aigo_uncalled_test.go`
+- **Upstream search (2026-12-30)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `first token claude tui wait`, `tools listed 300ms prompt`, `Enter paste wait claude interactive`, `claude-tui-helper latency`, `tools/list_changed first message`, `time to first token subscription`, `interactive start takes its turn parallel subagents` and `claude waits for another interactive start` (0 each). Issue #10480 reports the delay and is open with no fix.
 - **Verify**:
   - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestAIGO' ./internal/claudetui/ ./internal/tuitools/` → `ok` for both
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOQuickStartsGoTogether|TestAIGOStartGivenUpLeavesTheLine|TestAIGOResultsNoRunCalledForGoOnAtOnce|TestClaudeTUIStartsTakeTurns)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
 ## Sync History
@@ -196,3 +199,4 @@ These rules apply to every screen this fork adds or changes.
 - **2026-12-24**: Merged upstream `v0.1.7309` (`9e4e7f165780e4883e8750df053c640e1d7c8681`), tag `v0.1.7309-aigo.1`. Clean merge, no conflicts. P1-P4 patches retained (`yetone/magpie#11228` still open). All P1-P4 tests and Linux arm64 `nogui` build passed.
 - **2026-12-29**: Merged upstream `v0.1.7938` (`2a446695595e15744bec7518f98a5e636ac475b2`), tag `v0.1.7938-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`, keeping the P5 issued-key map across redraws). Adjusted P2/P3 in `internal/gui/assets/app.js` so the fork stays within upstream's lowered core script budget. P1-P5 patches retained. All P1-P5 verification and Linux arm64 `nogui` build passed.
 - **2026-12-30**: Merged upstream `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`), tag `v0.1.8055-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`: upstream's key icons, drawn on the rows that P5 leaves in the list). P1-P5 patches retained. Added `TestAIGOClaudeFastOffUntilAsked` (`internal/gateway/aigo_claude_fast_test.go`): a fast mode costs extra, so a sync that turned one on by default would fail there.
+- **2026-12-30**: Added P7 on `v0.1.8055`, tag `v0.1.8055-aigo.2`: a Claude Code run's turn goes as soon as it can, and quick starts go together. No request without tools in 144 new conversations under a slow tool server, busy CPUs and parallel starts, where the same code without the check lost them in 47 of 72.
