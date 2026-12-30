@@ -63,6 +63,14 @@ var (
 	// rows of one message are written together: a message is whole once
 	// none of its rows came for this long, or anything else did
 	messageQuiet = 150 * time.Millisecond
+	// how long a run with no tool server of magpie's gives its input to
+	// be listened to, and how often tail looks at what Claude Code wrote
+	inputSettle = 300 * time.Millisecond
+	tailLook    = 50 * time.Millisecond
+	// how long after a message shows in the prompt Enter is pressed: the
+	// first time for one with an image, again for one of words alone
+	// (enterBehind)
+	enterSettle = 150 * time.Millisecond
 )
 
 type shim struct {
@@ -90,6 +98,8 @@ type shim struct {
 	rowsMu sync.Mutex
 	rows   int
 	rowsCh chan struct{}
+	// sending is rows as the message being sent began (sent)
+	sending int
 	// said is the words of the messages that reached the transcript since
 	// one was sent, to check it whole (whole.go); nil when none is
 	said []heardRow
@@ -654,15 +664,21 @@ func (s *shim) ready() error {
 				// magpie's tool server carries (MinhuWang on X)
 				prompted = true
 			} else {
-				// drawn: a moment for its input to be listened to, and for
-				// the tools just listed to be taken up
-				time.Sleep(300 * time.Millisecond)
+				// drawn, and the tools listed can be used, which the tool
+				// server sees to (tuitools' takeUp)
+				if s.listed == "" {
+					time.Sleep(inputSettle)
+				}
 				return nil
 			}
 		}
+		look := 200 * time.Millisecond
+		if prompted {
+			look = tapPoll
+		}
 		select {
 		case <-s.Changed():
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(look):
 		case <-s.Exited():
 			return fmt.Errorf(EndedEarly+" (%v): %s", s.Exit(), s.LastScreen())
 		case <-deadline:
@@ -1549,7 +1565,7 @@ func typedSplit(ps []string) (head []string, middle string, tail []string) {
 // the prompt to show its end as shown does. A middle is waited for before
 // the tail, as any paste Claude Code may take in late. after is as for
 // shown.
-func (s *shim) typeText(text string, after int) (int, error) {
+func (s *shim) typeText(text string, after int, enter bool) (int, error) {
 	if tuidrive.OldConsole() {
 		// it may drop a paste's marks, and Claude Code then takes a read
 		// of over 800 characters as a paste, wherever that cuts the text
@@ -1571,6 +1587,9 @@ func (s *shim) typeText(text string, after int) (int, error) {
 		return 0, err
 	}
 	if middle == "" {
+		if err := s.enterBehind(enter); err != nil {
+			return 0, err
+		}
 		return s.shown(text, after, typedWait(len(text)))
 	}
 	s.ClearScreen()
@@ -1585,6 +1604,9 @@ func (s *shim) typeText(text string, after int) (int, error) {
 		return 0, err
 	}
 	if err := write(tail); err != nil {
+		return 0, err
+	}
+	if err := s.enterBehind(enter); err != nil {
 		return 0, err
 	}
 	rest := strings.Join(tail, "")
@@ -1610,7 +1632,7 @@ func typedWait(n int) time.Duration {
 // the prompt after it (2.1.318).
 func (s *shim) send(pieces []piece) error {
 	s.rowsMu.Lock()
-	before := s.rows
+	s.sending = s.rows
 	s.said = []heardRow{} // kept from now on (heard), till send returns
 	s.rowsMu.Unlock()
 	defer s.heardAll()
@@ -1647,22 +1669,24 @@ func (s *shim) send(pieces []piece) error {
 		}
 		pasted.WriteString(p.text)
 		pasted.WriteByte('\n')
-		if marker, err = s.typeText(p.text, marker); err != nil {
+		if marker, err = s.typeText(p.text, marker, len(pieces) == 1); err != nil {
 			return err
 		}
 	}
-	time.Sleep(150 * time.Millisecond)
+	entered := len(pieces) == 1 && images == 0
+	if !entered {
+		time.Sleep(enterSettle)
+	}
 	tries, start := sentTries(pasted.Len()), time.Now()
 	for try := 0; try < tries; try++ {
-		if _, err := io.WriteString(s.Term, "\r"); err != nil {
+		by := time.After(sentWait)
+		if entered && try == 0 {
+			by = time.After(enterSettle)
+		} else if _, err := io.WriteString(s.Term, "\r"); err != nil {
 			return err
 		}
-		by := time.After(sentWait)
 		for {
-			s.rowsMu.Lock()
-			sent := s.rows > before
-			s.rowsMu.Unlock()
-			if sent {
+			if s.sent() {
 				return s.checkWhole(pasted.String(), images)
 			}
 			select {
@@ -2023,6 +2047,9 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	seen, asWritten := seenTail(text, tail)
 	shownBy := time.After(wait)
 	for {
+		if s.sent() {
+			return after, nil
+		}
 		if n, ok := s.textTaken(tail, after); ok {
 			return n, nil
 		}
@@ -2031,6 +2058,7 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 		}
 		select {
 		case <-s.Changed():
+		case <-s.rowsCh:
 		case <-time.After(100 * time.Millisecond):
 		case <-shownBy:
 			return after, nil
@@ -2183,6 +2211,8 @@ func (s *shim) tail(from int64) {
 	}
 	t := newTranslator(s)
 	t.tap = s.tap
+	wrote, stop := s.wrote(path)
+	defer stop()
 	rd := bufio.NewReaderSize(f, 1<<20)
 	var part []byte
 	for {
@@ -2204,7 +2234,7 @@ func (s *shim) tail(from int64) {
 			// a tapped reply's stream tells its usage
 			s.statusLine.read(s)
 		}
-		wait := 50 * time.Millisecond
+		wait := tailLook
 		if s.tap != nil && s.tap.going(false) {
 			wait = tapPoll
 		}
@@ -2218,6 +2248,7 @@ func (s *shim) tail(from int64) {
 			t.flush()
 			s.tap.settle()
 			return
+		case <-wrote:
 		case <-time.After(wait):
 		}
 	}

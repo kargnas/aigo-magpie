@@ -117,6 +117,7 @@ func RunMCP(args []string) error {
 		_ = enc.Encode(v)
 		outMu.Unlock()
 	}
+	taking := newTakeUp(respond, len(args) == 3)
 	// listed is closed by the next tools/list, once the tools changed
 	var toolsMu sync.Mutex
 	var listed chan struct{}
@@ -143,7 +144,7 @@ func RunMCP(args []string) error {
 			continue
 		}
 		// Notifications have no id and must not receive a response.
-		if len(req.ID) == 0 {
+		if len(req.ID) == 0 || taking.answered(req) {
 			continue
 		}
 		go func(req rpcRequest) {
@@ -151,6 +152,7 @@ func RunMCP(args []string) error {
 			var rpcErr any
 			switch req.Method {
 			case "initialize":
+				taking.client(req.Params)
 				result = map[string]any{
 					"protocolVersion": "2025-06-18",
 					"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
@@ -213,9 +215,10 @@ func RunMCP(args []string) error {
 			}
 			respond(response)
 			if req.Method == "tools/list" {
-				// after the answer: Claude Code has the tools as the
-				// interactive mode's first message is sent
-				listedFile()
+				// after the answer, and once Claude Code can use them: it
+				// has the tools as the interactive mode's first message
+				// is sent
+				taking.listed(listedFile)
 			}
 		}(req)
 	}

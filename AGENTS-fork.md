@@ -171,6 +171,22 @@ These rules apply to every screen this fork adds or changes.
   - `go test -tags nogui -count=1 -run TestAIGOIssuedKeysMapEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
   - `go test -tags nogui -count=1 -run TestAIGOKeyLastUsed ./internal/budget` → `ok github.com/yetone/magpie/internal/budget`
 
+### P7 — A Claude Code Run's Turn Goes as Soon as It Can
+- **Purpose & retention**: Magpie waited fixed times on each turn that a Claude Code run answers, about 0.65s on a new conversation and 0.2s on each later turn, and a long task pays the second one on every turn. The first message now goes once Claude Code has shown that it can use the tools, Enter goes right behind the words, and a reply is passed on as it is written. Drop when upstream has no fixed waits left there ([yetone/magpie#10480](https://github.com/yetone/magpie/issues/10480)).
+- **Why the fork**: the waits are in the helper that types into Claude Code. No setting, management route or plugin reaches them.
+- **Why a Magpie screen**: no screen.
+- **AIGO mark**: none. It repairs a delay that any Magpie has.
+- **Entrypoints & implementation**:
+  - `internal/tuitools/aigo_taken.go` (`takeUp`, told of the client, its lists and its answers by `RunMCP` in `internal/tuitools/mcp.go`)
+  - `internal/claudetui/aigo_enter.go` (`enterBehind`, called from `typeText`; `sent`, asked in `send` and `shown`)
+  - `internal/claudetui/aigo_wrote.go` (`wrote`, whose ticks wake `tail`)
+  - `internal/claudetui/tui.go` (`ready` waits `inputSettle` only for a run with no tool server; `send` takes the Enter that `typeText` typed as its first)
+  - Tests: `internal/tuitools/aigo_taken_test.go`, `internal/claudetui/aigo_waits_test.go`
+- **Upstream search (2026-12-30)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `first token claude tui wait`, `tools listed 300ms prompt`, `Enter paste wait claude interactive`, `claude-tui-helper latency`, `tools/list_changed first message` and `time to first token subscription` (0 each). Issue #10480 reports the delay and is open with no fix.
+- **Verify**:
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^TestAIGO' ./internal/claudetui/ ./internal/tuitools/` → `ok` for both
+  - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
+
 ## Sync History
 
 - **2026-12-22**: Initial fork on `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`), tag `v0.1.5757-aigo.1` (`ae2b6894963b369c8aa13289cb0268f094c0f347`).

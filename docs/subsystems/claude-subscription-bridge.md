@@ -726,9 +726,12 @@ Code made it. At load it writes
 `{tap: "on"}`, or `{tap: "none"}` when there is no `FetchSession` to
 replace.
 
-The helper reads the file every time round the tail loop, every 10ms
-while a stream is open, and tells each event as `-p` does: a
-`stream_event` line. Order is kept two ways:
+The helper reads the file every time round the tail loop, and tells each
+event as `-p` does: a `stream_event` line. The loop goes round as Claude
+Code or the tap writes (`wrote`, the system's file events), and every 10ms
+while a stream is open and 50ms otherwise where the system can't tell, as
+for a Claude Code in WSL. Looking alone passed the first words of a reply
+on up to 50ms late. `TestAIGOReplyIsReadAsItIsWritten` holds it. Order is kept two ways:
 
 - Before an assistant message `X` from the transcript is told,
   `tap.before` waits up to 1s (`tapWait`) for a stream with no
@@ -1254,7 +1257,18 @@ before the next piece or its Enter, and goes on when it still isn't
 shown. Until 11-01 words over 400KB were
 refused with a 502 (`big`), a bound no paste had been tried at.
 
-`send` then presses Enter `sentWait` (3s) apart until a row of the
+Enter goes right behind a message's words (`enterBehind`), and the
+transcript's row, not the prompt, says that it was sent. Claude Code
+takes its keys in order, and an Enter that comes while it takes a paste
+in is pressed once it has (2.1.337). Waiting for the prompt to show the
+words, and 150ms more, held every turn about 0.2s.
+`TestAIGOEnterGoesBehindTheWords` holds it. A message with an image is
+sent as before, its Enter pressed 150ms after the prompt shows it
+(`enterSettle`): Claude Code reads the image's file meanwhile, and drops
+an Enter that comes then.
+
+With no row 150ms after the prompt shows the words, `send` presses Enter
+again, then `sentWait` (3s) apart until a row of the
 message reaches the transcript. An Enter that lands while Claude Code
 still takes the paste in is part of it, so the number of Enters grows
 with the message: 15 (45s) and one more for every 24KB, a second for
@@ -1701,13 +1715,31 @@ at the prompt was answered without the agent's tools (MinhuWang on X, a pi
 agent whose tool server was slow to load; with the server held 8s, the
 real 2.1.309 answered as if it had none). So `startRun` gives
 `claude-mcp-helper` a third argument, `listed` in the run's temp folder,
-which it writes once it has answered `tools/list`
+which it writes once Claude Code can use the tools it listed
 (`claudetui.MCPCommand`), and `ready` reads that path from the run's
 `--mcp-config` (`mcpListed`) and waits for the file as well as the prompt,
 within the same 45 seconds; past them it ends, saying the tools weren't
-listed. The model test's and warm-up's runs have no such server and don't
-wait. `TestShimFirstMessageWaitsForTools` and
-`TestToolsListedFileWritten` hold it. So the bridge waits for it `tuiInitWait` (`ReadyWait` and twice a
+listed. The model test's and warm-up's runs have no such server; theirs
+is given 300ms to listen to its input (`inputSettle`).
+
+Claude Code can use the tools a moment after it has read the list: it
+puts them in its state in a batch a 16ms timer runs (2.1.337), and tells
+no one. A message sent as the list was answered went without the tools in
+about half of the new conversations, so 300ms were waited, whatever
+Claude Code had done by then. The tool server now has Claude Code show it
+(`takeUp` in `internal/tuitools/aigo_taken.go`): it says that the tools
+changed until Claude Code lists them again, which it does only once the
+first list is on its way into the batch, waits `batchDue`, longer than
+the batch does, and pings. The answer comes after the timers that were
+due, as both run on Claude Code's one event loop, so a slow computer only
+makes it come later. A client not named `claude-code` is taken at its
+first list, and a Claude Code that doesn't do this holds the message
+`takeUpMost` (5s) at most. `TestAIGOFirstMessageWaitsForToolsTaken`,
+`TestAIGOFirstMessageGoesWithoutAnAnswer` and
+`TestAIGOFirstMessageGoesOnceToolsAreTaken` hold it.
+
+`TestShimFirstMessageWaitsForTools` and `TestToolsListedFileWritten` hold
+the wait for the file. The bridge waits for the helper `tuiInitWait` (`ReadyWait` and twice a
 control request's 10s), not the 10s of any other control request. With
 10s, a Claude Code slower than that to start (2 vCPU in Docker) was ended
 as the helper waited, and every try was answered 502 "Claude Code has
