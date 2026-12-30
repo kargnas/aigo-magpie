@@ -1499,7 +1499,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	// the interactive mode's start takes its turn (tuiStarts); held till
 	// this run has been started and answered, and given back however this
 	// goes
-	turn := func() {}
+	turn, up := func(bool) {}, false
 	if tui {
 		release, err := tuiStartTurn(ctx, "a Claude Code run on "+model)
 		if err != nil {
@@ -1508,7 +1508,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		}
 		turn = release
 	}
-	defer turn()
+	defer func() { turn(up) }()
 	// the caller's message goes as text only, by a rule in -p's settings
 	// and by its words (callerWords), or by its words alone: for every
 	// caller, one on this computer included, as what comes through a tunnel
@@ -1737,6 +1737,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			}
 			return nil, nil, err
 		}
+		up = true
 	}
 	if err := run.setSafeguards(req); err != nil {
 		run.abort()
@@ -1786,25 +1787,21 @@ var claudeTUIHelper string
 // with one start to do, not a pile.
 // Runs already up are none of it: a -p run starts without a prompt to
 // wait for, and a start that fits in the wait alone holds the turn only
-// as long as coming up takes.
-var tuiStarts = make(chan struct{}, 1)
+// as long as coming up takes. Where starts come up quickly a few go at
+// once (startTurns).
+var tuiStarts = newStartTurns()
 
-// tuiStartTurn takes the one start's turn, waiting as long as ctx lasts.
-func tuiStartTurn(ctx context.Context, what string) (func(), error) {
-	select {
-	case tuiStarts <- struct{}{}:
-		return func() { <-tuiStarts }, nil
-	default:
-	}
-	began := time.Now()
-	log.Printf("claude: %s waits for another interactive start to show its prompt", what)
-	select {
-	case tuiStarts <- struct{}{}:
+// tuiStartTurn takes a start's turn, waiting as long as ctx lasts.
+func tuiStartTurn(ctx context.Context, what string) (func(up bool), error) {
+	var began time.Time
+	release, err := tuiStarts.take(ctx, func() {
+		began = time.Now()
+		log.Printf("claude: %s waits for another interactive start to show its prompt", what)
+	})
+	if err == nil && !began.IsZero() {
 		log.Printf("claude: %s had its start's turn after %s", what, time.Since(began).Round(time.Millisecond))
-		return func() { <-tuiStarts }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	return release, err
 }
 
 // controlWait is how long Claude Code may take to answer a control
@@ -7737,6 +7734,9 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			return run, named, byRemap
 		}
 		why = w
+		if !b.waitHelps(calls, fresh) {
+			break
+		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	return nil, nil, why

@@ -93,15 +93,21 @@ func (c *claudeClient) mayGo() bool { _, err := os.Stat(c.listed); return err ==
 // first message goes once it has shown so: it read the list again, and then answered a ping. Let go as the first list
 // was answered, 6 of 10 first messages reached the model without the agent's tools.
 func TestAIGOFirstMessageWaitsForToolsTaken(t *testing.T) {
+	was := askAgain
+	askAgain = time.Minute // it is asked once: no ping but the two is on its way
+	t.Cleanup(func() { askAgain = was })
 	c := startClaudeClient(t)
 	c.pong(c.next("ping", isPing))
 	c.next("word that the tools changed", isChanged)
 	if c.mayGo() {
 		t.Fatal("the message may go before Claude Code read the list again")
 	}
+	again := time.Now()
 	c.list(3)
-	// pings sent before that say nothing of the tools: the last one does
 	last := c.next("ping after the list was read again", isPing)
+	if after, batch := time.Since(again), 16*time.Millisecond; after <= batch {
+		t.Fatalf("the ping came %v after the list was read again: Claude Code's batch runs %v after it, so the answer doesn't show that it ran", after, batch)
+	}
 	if c.mayGo() {
 		t.Fatal("the message may go before Claude Code answered the ping")
 	}
@@ -109,13 +115,6 @@ func TestAIGOFirstMessageWaitsForToolsTaken(t *testing.T) {
 	for by := time.Now().Add(10 * time.Second); !c.mayGo(); time.Sleep(time.Millisecond) {
 		if time.Now().After(by) {
 			t.Fatal("the message never goes")
-		}
-		select {
-		case m := <-c.asked:
-			if isPing(m) {
-				c.pong(m)
-			}
-		default:
 		}
 	}
 }

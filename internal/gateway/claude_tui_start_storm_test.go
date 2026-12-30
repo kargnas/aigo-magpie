@@ -28,6 +28,10 @@ import (
 // must alternate — no begin while another is still starting — and every
 // call is answered.
 func TestClaudeTUIStartsTakeTurns(t *testing.T) {
+	// no start has come up yet, whatever an earlier test's did
+	tuiStarts.mu.Lock()
+	tuiStarts.quick = false
+	tuiStarts.mu.Unlock()
 	h := newReplyHarness(t, "ok")
 	claudeTUIRuns = true
 	t.Cleanup(func() { claudeTUIRuns = false })
