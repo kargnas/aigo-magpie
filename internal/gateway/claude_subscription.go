@@ -1786,25 +1786,21 @@ var claudeTUIHelper string
 // with one start to do, not a pile.
 // Runs already up are none of it: a -p run starts without a prompt to
 // wait for, and a start that fits in the wait alone holds the turn only
-// as long as coming up takes.
-var tuiStarts = make(chan struct{}, 1)
+// as long as coming up takes. Where starts come up quickly a few go at
+// once (startTurns).
+var tuiStarts = newStartTurns()
 
-// tuiStartTurn takes the one start's turn, waiting as long as ctx lasts.
+// tuiStartTurn takes a start's turn, waiting as long as ctx lasts.
 func tuiStartTurn(ctx context.Context, what string) (func(), error) {
-	select {
-	case tuiStarts <- struct{}{}:
-		return func() { <-tuiStarts }, nil
-	default:
-	}
-	began := time.Now()
-	log.Printf("claude: %s waits for another interactive start to show its prompt", what)
-	select {
-	case tuiStarts <- struct{}{}:
+	var began time.Time
+	release, err := tuiStarts.take(ctx, func() {
+		began = time.Now()
+		log.Printf("claude: %s waits for another interactive start to show its prompt", what)
+	})
+	if err == nil && !began.IsZero() {
 		log.Printf("claude: %s had its start's turn after %s", what, time.Since(began).Round(time.Millisecond))
-		return func() { <-tuiStarts }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	return release, err
 }
 
 // controlWait is how long Claude Code may take to answer a control

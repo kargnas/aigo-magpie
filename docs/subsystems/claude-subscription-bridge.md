@@ -1751,6 +1751,16 @@ So does a helper that ends saying why Claude Code didn't come up ("claude-tui:
 that can't load its session does): a new Claude Code told the whole
 conversation waits on the same thing, and the turn was answered 502 after
 twice 45s (sowhynot). `TestClaudeTUINoPromptNotTriedAgain` holds both.
+
+Interactive starts take turns (`tuiStarts`): six at once on a slow machine
+all came up too late, each was answered 502, and the retries started the
+pile again (#5579). One goes at a time until one has come up within 1.5s
+(`startQuick`). Then as many go at once as there are pairs of CPUs, four at
+most, until one takes longer (`startTurns` in
+`internal/gateway/aigo_starts.go`). In one line whatever the machine, the
+fifth of five subagents started together waited for the four before it.
+`TestAIGOQuickStartsGoTogether` and `TestClaudeTUIStartsTakeTurns` hold it.
+
 A Claude Code that drew nothing in that time (0 bytes read) is said with
 what it runs meanwhile, asked of the kernel (`undrawn`, macOS and Linux;
 not of `ps`, whose answer can come after the caller is gone, #11233): its
