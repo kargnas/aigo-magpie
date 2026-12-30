@@ -28,6 +28,7 @@ func fastHome(t *testing.T) {
 }
 
 func TestCanFast(t *testing.T) {
+	t.Cleanup(AccountFastForTest())
 	fastHome(t)
 	codex := Provider{ID: "codex", Account: &Account{Agent: "codex"}}
 	claude := Provider{ID: "claude", Account: &Account{Agent: "claude"}, Anthropic: "https://api.anthropic.com"}

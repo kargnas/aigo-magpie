@@ -5,7 +5,7 @@
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
 - **Last synced upstream ref**: `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`)
-- **Latest fork release tag**: `v0.1.8055-aigo.2`
+- **Latest fork release tag**: `v0.1.8055-aigo.3`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -190,6 +190,23 @@ These rules apply to every screen this fork adds or changes.
   - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOQuickStartsGoTogether|TestAIGOStartGivenUpLeavesTheLine|TestAIGOOnlyAStartThatCameUpIsQuick|TestAIGOResultsWaitOnlyWhereItHelps|TestClaudeTUIStartsTakeTurns)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
   - `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags nogui,grpcnotrace -o /dev/null .` → exit 0
 
+### P8 — No Fast Mode Billed Beyond the Plan
+- **Purpose & retention**: from upstream `v0.1.7309` a Claude account's models have Claude Code's fast mode, which is billed as extra usage and never to the plan. AIGO needs that no request costs extra by what it asks for. The mode is not offered in any list, and a request that asks for it, in any API's words or through a pick or a group saved before, is answered at the usual speed with no error. A provider with an API key keeps its fast mode. Drop when AIGO decides to pay for the mode, or when upstream has a setting for the mode alone.
+- **Why the fork**: AIGO cannot do it, because only Magpie knows whether an account that has the mode serves a request, and AIGO relays the same field for models whose fast mode it wants. The setting `Spend extra usage` also stops an account that has used up its plan, which AIGO doesn't want to change. A plugin cannot hold a limit, because its hooks fail open.
+- **Why a Magpie screen**: no new screen.
+- **AIGO mark**: beside `Spend extra usage` in the Claude provider's editor, the setting whose fast mode part no longer applies.
+- **Entrypoints & implementation**:
+  - `internal/provider/aigo_fast.go` (`accountFast`, off; `AccountFastForTest` turns it on for upstream's tests of the mode)
+  - `internal/provider/groupfast.go` (`FastExtra` asks `accountFast`, and `listedFast` asks `FastExtra`)
+  - `internal/gateway/claude_subscription.go` (`claudeRunsFast` asks `FastExtra`)
+  - `internal/gui/assets/aigomark.js` (`aigoMark`), called from `egressRows` in `internal/gui/assets/egress.js`; `internal/gui/assets/app.css` (`.aigo-mark`); `internal/gui/assets/i18n.js` (its text)
+  - Tests: `internal/gateway/aigo_claude_fast_test.go`, `internal/gui/aigo_mark_embed_test.go`, `internal/gui/tests/aigo-mark.test.cjs`
+- **Upstream search (2026-12-30)**: `gh search issues` and `gh search prs` in `yetone/magpie` for `fast mode subscription extra usage`, `disable fast mode Claude` and `service_tier fast account` (0 each).
+- **Verify**:
+  - `CGO_ENABLED=0 go test -tags nogui -count=1 -run '^(TestAIGOClaudeAccountNeverRunsFast|TestClaudeRunGoesFast|TestClaudeRunFastOnlyWhereItCan|TestClaudeTUIRunGoesFast|TestClaudeFastPick)$' ./internal/gateway/` → `ok github.com/yetone/magpie/internal/gateway`
+  - `go test -tags nogui -count=1 -run TestAIGOFastMarkEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+  - `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/aigo-mark.test.cjs`
+
 ## Sync History
 
 - **2026-12-22**: Initial fork on `v0.1.5757` (`9c612b18890787c85c2ab7b67b2df940fddb1604`), tag `v0.1.5757-aigo.1` (`ae2b6894963b369c8aa13289cb0268f094c0f347`).
@@ -198,5 +215,6 @@ These rules apply to every screen this fork adds or changes.
 - **2026-12-22**: Fixed two saved-proxy GUI bugs on `v0.1.7042`, tag `v0.1.7042-aigo.2`: (1) added `.say` to `.saved-proxy > .who > .sub` in `internal/gui/assets/proxies.js` so proxy test results stay visible under upstream's `@media (hover: hover)` hint-clipping rule in `app.css`; (2) disambiguated `withSavedMode` with `"proxy: Saved"` in `internal/gui/assets/app.js` and `internal/gui/assets/i18n.js` so Korean shows `"저장되어 있는 것"` instead of `"저장했어요"` while keeping save-confirmation toasts as `"저장했어요"`. Drop each fix once upstream resolves it.
 - **2026-12-24**: Merged upstream `v0.1.7309` (`9e4e7f165780e4883e8750df053c640e1d7c8681`), tag `v0.1.7309-aigo.1`. Clean merge, no conflicts. P1-P4 patches retained (`yetone/magpie#11228` still open). All P1-P4 tests and Linux arm64 `nogui` build passed.
 - **2026-12-29**: Merged upstream `v0.1.7938` (`2a446695595e15744bec7518f98a5e636ac475b2`), tag `v0.1.7938-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`, keeping the P5 issued-key map across redraws). Adjusted P2/P3 in `internal/gui/assets/app.js` so the fork stays within upstream's lowered core script budget. P1-P5 patches retained. All P1-P5 verification and Linux arm64 `nogui` build passed.
-- **2026-12-30**: Merged upstream `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`), tag `v0.1.8055-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`: upstream's key icons, drawn on the rows that P5 leaves in the list). P1-P5 patches retained. Added `TestAIGOClaudeFastOffUntilAsked` (`internal/gateway/aigo_claude_fast_test.go`): a fast mode costs extra, so a sync that turned one on by default would fail there.
+- **2026-12-30**: Merged upstream `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`), tag `v0.1.8055-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`: upstream's key icons, drawn on the rows that P5 leaves in the list). P1-P5 patches retained. Added a test that a fast mode costing extra never starts unasked (P8 replaced it).
 - **2026-12-30**: Added P7 on `v0.1.8055`, tag `v0.1.8055-aigo.2`: a Claude Code run's turn goes as soon as it can, and quick starts go together. No request without tools in 144 new conversations under a slow tool server, busy CPUs and parallel starts, where the same code without the check lost them in 47 of 72.
+- **2026-12-30**: Added P8 on `v0.1.8055`, tag `v0.1.8055-aigo.3`: a Claude account neither offers nor runs the fast mode that is billed beyond the plan.
