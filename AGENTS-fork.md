@@ -46,17 +46,22 @@ For a thing that people look at, this list decides and not the one above. A list
 **A feature that is added to Magpie for AIGO always says so on the screen.** A small AIGO logo stands at the setting of the feature. When the pointer rests on the logo, a text tells the reader openly:
 
 - **Why it is there**: what AIGO needs that Magpie did not do.
-- **What its logic does**: when it runs, what it reads, changes and sends, and what Magpie would do without it.
+- **What its logic does**: when it runs, and what it reads, changes and sends.
+- **What Magpie does without it.**
 
 Rules of the mark:
 
 - "Added for AIGO" or a patch number alone is not an explanation.
 - A feature without a setting of its own has the logo at the setting or the list whose behavior it changes. A feature whose only setting is a key in `settings.json` has the logo on the Settings page, beside the settings that it belongs to.
 - **A change that nobody can see on a screen needs the logo too.** Only two kinds of patch have none, and the ledger entry says which one it is: a repair of a fault that any Magpie has, and a read-only API that no Magpie screen uses.
-- The logo takes keyboard focus, and a screen reader reads the same text. `infoTip` in `internal/gui/assets/plugins/routing/client.js` is the pattern: `title`, `aria-label` and `tabIndex`.
+- The text also shows when the logo gets keyboard focus, and a screen reader reads the same text.
 - The text goes through `t()` and has every language of [translating](docs/translating.md).
 - A commit that changes the logic changes the text too. A text that no longer matches the code is a bug.
-- One shared helper, `internal/gui/assets/aigomark.js`, draws every logo. The first patch that needs it adds it, with the small cut of the AIGO logo (the dashboard's favicon).
+- One shared helper, `internal/gui/assets/aigomark.js`, draws every logo and holds every text (`SAID`). A new logo is an entry there and one call of `aigoMarkAt(node, entry)` that puts it after `node`. `internal/gui/assets/icons/aigo.svg` is a copy of the AIGO dashboard's favicon.
+- **Verify** the logos with each patch that has one:
+  - `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/aigo-mark.test.cjs`
+  - `go test -tags nogui -count=1 -run TestAIGOMarkEmbedded ./internal/gui` → `ok github.com/yetone/magpie/internal/gui`
+  - `node --test internal/gui/tests/i18n-keys.test.cjs` finds a text without a translation. `NODE_PATH=<node_modules that holds playwright> node --test internal/gui/tests/gui-{zh-tw,ja,de,ko}.test.cjs` finds one that a language lacks.
 
 ### The Shape of a Patch
 
@@ -80,7 +85,7 @@ A patch PR is not ready until the `P<n>` entry has all of these lines. A missing
 - **Upstream search**: the issues and the PRs of `yetone/magpie` that were searched before the first line of code, or **Upstream issue** when the patch has one. When upstream has a fix that fits, take it with a sync or a cherry-pick and write none.
 - **Verify**: the commands and the expected results.
 
-P1 to P5 are older than this section. An entry that says `missing` still owes its AIGO mark. The next change to what a patch does brings that patch up to these rules. Moving its code in a sync is not such a change.
+P1 to P5 are older than this section. The next change to what a patch does brings that patch up to these rules. Moving its code in a sync is not such a change.
 
 ## Fork UI Rules
 
@@ -95,7 +100,7 @@ These rules apply to every screen this fork adds or changes.
 - **Purpose & retention**: AIGO issues one Magpie gateway key per member scope (`POST /v1/magpie/keys`) and requires deny-by-default semantics so providers added later are never opened automatically, and explicit model lists (e.g., routing groups) are never widened by listed accounts. Drop only if upstream adopts equivalent closed-list semantics.
 - **Why the fork**: an account list holds a key only for the providers that it names (`AllowsAccount`), and no setting and no management route closes the others. A plugin cannot hold a right, because its hooks fail open.
 - **Why a Magpie screen**: no screen.
-- **AIGO mark**: missing. It belongs at the heading of the map of issued keys (P5), because AIGO puts `*/-` only on the keys that it issues. One logo there explains P1 and P5.
+- **AIGO mark**: at the heading of the map of issued keys (`SAID.keys`), because AIGO puts `*/-` only on the keys that it issues. One logo there explains P1 and P5.
 - **Entrypoints & implementation**:
   - `internal/access/accounts.go` (`ClosedList = "*/-"`, `CleanAccounts`, `AllowsAccount`)
   - `internal/access/models.go` (`HeldModels`: skips `ClosedList`, and returns explicit `models` unchanged when `ClosedList` is present)
@@ -110,7 +115,7 @@ These rules apply to every screen this fork adds or changes.
 - **Purpose & retention**: When Magpie's GUI runs behind AIGO's GUI listener, admins can pick AIGO-discovered host egress proxies (`GET /__aigo/egress-proxies`, `POST /__aigo/egress-proxies/scan`) beside every custom proxy input and one-click import healthy proxies into Settings › Network › Saved proxies. Silent no-op when Magpie runs standalone (404) or `egressProxies` is unset. Keep as minimal 1-line lazy imports.
 - **Why the fork**: the management API has no route for saved proxies, and no setting and no plugin adds a choice to a proxy field.
 - **Why a Magpie screen**: the admin picks the proxy in the middle of Magpie's own sign-in, account and saved-proxy forms.
-- **AIGO mark**: missing. The two buttons say `AIGO` and what a click does, without the logo, the reason and the logic.
+- **AIGO mark**: after each `AIGO` button of a proxy field (`SAID.picker`). The logo at Settings › Network › Proxies explains the import (`SAID.proxies`).
 - **Entrypoints & implementation**:
   - `internal/gui/assets/aigoproxies.js` (`window.aigoProxyAttach` and `window.aigoProxyImportBtn` scan on demand and identify saved endpoints in the configured range for tests)
   - `internal/gui/assets/app.js` (`proxyRowParts` covers both `proxyPicker` and `proxyLine` via `{ after: saved }`, plus `proxyRow`, and `withSavedMode` uses disambiguated `"proxy: Saved"` label)
@@ -129,7 +134,7 @@ These rules apply to every screen this fork adds or changes.
 - **Purpose & retention**: AIGO pins each account to one of several egress proxies, so an admin must see which public address a proxy leaves from. A passed check reads `<latency> · <exit IP> · <region>` after a green dot instead of the word "Reachable" (Fork UI Rules); a failed check reads as upstream wrote it. Drop the exit-address part once upstream puts `ip` in the line. Keep the dot while the rule stands.
 - **Why the fork**: Magpie's page draws the line of a check. No setting and no plugin changes it, and the management API has no route for a proxy check.
 - **Why a Magpie screen**: the admin runs the check in Magpie's own proxy forms and reads the answer there.
-- **AIGO mark**: missing. It belongs at the saved proxies in Settings › Network.
+- **AIGO mark**: at the heading Settings › Network › Proxies (`SAID.proxies`), also for the checks in the provider editor and the sign-in, which work the same way.
 - **Entrypoints & implementation**:
   - `internal/gui/assets/proxies.js` (`bindProxyTest` owns one result per visible control, `proxyCheckNode` renders it, and `renderSavedProxies` schedules checks for visible AIGO rows)
   - `internal/gui/assets/signsheets.js` (`signTestBtn` uses `bindProxyTest` and `proxyCheckNode`)
@@ -158,7 +163,7 @@ These rules apply to every screen this fork adds or changes.
 - **Purpose & retention**: AIGO issues one gateway key per member under `aigo-issuer`, so the Gateway page listed as many keys as there are members among the few the admin made. The issued keys of a key are now a map below the list: a square for each key, the last used first, darker the later it was used, and crossed when it can't be used (it or its issuer is off, or its limit is spent). A square picked by a click, the arrow keys or the search is named in the line under the map, by the email in the name that AIGO gives it. The line only tells: an issued key is replaced by itself, so the page has no action for one. Connect's key picker offers no issued key. Drop once upstream groups or filters issued keys.
 - **Why the fork**: Magpie has no setting that groups, filters or hides issued keys. The management API lists them (`GET /v1/magpie/admin/gateway-keys`) but changes no screen, and no plugin changes the list of the Gateway page.
 - **Why a Magpie screen** (owner): the AIGO dashboard could draw the map from that API. The owner chose the Gateway page on 2026-12-25, before the rule about the dashboard, so the map stays there.
-- **AIGO mark**: missing. It belongs at the heading of the map, together with P1.
+- **AIGO mark**: at the heading of the map (`SAID.keys`), together with P1.
 - **Entrypoints & implementation**:
   - `internal/gui/assets/plugins/gateway/keys.js` (`issuedMaps`, `issuedMapNew`, `issuedWho`, `issuedLook`, `issuedSaid`, called from `renderGatewayKeys`, which leaves a map in the page over a redraw; `gatewayKeysArrange` sends the place in the whole order, since the list leaves the issued keys out)
   - `internal/gui/assets/plugins/gateway/client.js` (`renderConnect` leaves out keys with an `issuer`)

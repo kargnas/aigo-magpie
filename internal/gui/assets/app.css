@@ -4971,7 +4971,14 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .editor .proxy-row .proxy-at:has(> input.proxy-url.off + .proxy-saved[hidden]) { display: none; }
 .editor .proxy-row .proxy-test { flex: none; }
 .aigo-proxy-pick { flex: none; white-space: nowrap; }
-.aigo-proxy-pick.off, .aigo-proxy-pick.gone { display: none; }
+.aigo-proxy-pick.off, .aigo-proxy-pick.gone, .aigo-mark:is(.off, .gone, [hidden]) { display: none; }
+/* the AIGO logo at a thing this fork adds for AIGO (aigomark.js) */
+.aigo-mark { display: inline-flex; flex: none; border-radius: 4px; cursor: help; outline: none; }
+.aigo-mark > img { width: 14px; height: 14px; }
+.aigo-mark:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+.row-head > .label + .aigo-mark { margin-left: 6px; }
+.gw-issued .row-head > .label + .aigo-mark { margin-left: -4px; }
+.aigo-proxy-pick + .aigo-mark { margin-left: -6px; }
 .editor .proxy-pick .hint.err { color: var(--red); }
 .editor .acct-proxy .proxy-out { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .editor .acct-proxy .proxy-out[hidden] { display: none; }

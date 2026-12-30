@@ -1,6 +1,7 @@
 // AIGO egress proxy picker for Magpie GUI.
 // Lazy-imported from proxy inputs and Settings > Network > Saved proxies;
 // silent no-op when Magpie is not behind AIGO or egressProxies is unset.
+import "./aigomark.js";
 import { displayMs } from "./proxies.js";
 
 (function () {
@@ -71,10 +72,14 @@ import { displayMs } from "./proxies.js";
       btn.title = "Pick an AIGO discovered egress proxy";
       if (opts.onPointerDown) btn.onpointerdown = opts.onPointerDown;
 
+      (opts.after || addr).after(btn);
+      const mark = window.aigoMarkAt(btn, "picker");
       const sync = () => {
-        btn.classList.toggle("off", addr.classList.contains("off"));
-        btn.classList.toggle("gone", addr.classList.contains("gone"));
-        btn.hidden = !!addr.hidden;
+        for (const x of [btn, mark]) {
+          x.classList.toggle("off", addr.classList.contains("off"));
+          x.classList.toggle("gone", addr.classList.contains("gone"));
+          x.hidden = !!addr.hidden;
+        }
       };
       sync();
       const mo = new MutationObserver(() => {
@@ -148,8 +153,6 @@ import { displayMs } from "./proxies.js";
         if (btn.classList.contains("open")) return closeProtoMenu();
         scanMenu();
       };
-
-      (opts.after || addr).after(btn);
     }).catch(statusTErr);
   };
 

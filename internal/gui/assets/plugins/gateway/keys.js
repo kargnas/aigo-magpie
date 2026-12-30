@@ -566,7 +566,8 @@ function issuedMapNew() {
   head.append(label, el("span", "grow"), find);
   card.append(grid, line);
   box.append(head, card, legend);
-  return { box, show: (by, ks) => { issuer = by; keys = ks; draw(); } };
+  const mark = () => import(new URL("aigomark.js", document.baseURI).href).then(() => window.aigoMarkAt(label, "keys"), () => {});
+  return { box, show: (by, ks) => { issuer = by; keys = ks; draw(); mark(); } };
 }
 
 // the key page (the gateway's /me): where a key's holder, with their key
