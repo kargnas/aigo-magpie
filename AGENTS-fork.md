@@ -4,8 +4,8 @@
 - **Upstream repo (`upstream`)**: `https://github.com/yetone/magpie.git`
 - **Operating branch**: `aigo` (default branch)
 - **Sync target**: latest stable release tag (`draft == false && prerelease == false`) with published `ghcr.io/yetone/magpie:<ver>` image
-- **Last synced upstream ref**: `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`)
-- **Latest fork release tag**: `v0.1.8055-aigo.3`
+- **Last synced upstream ref**: `v0.1.8094` (`4c2d795e3eb3c2e76654a008714441f10fb876e8`)
+- **Latest fork release tag**: `v0.1.8094-aigo.1`
 - **Merge method**: history-preserving merge commit (`git merge --no-ff`, PR `method=merge`; never rebase/squash/force-push)
 - **Push owner**: active AIGO maintainer session on this host (`kargnas`)
 
@@ -218,3 +218,4 @@ These rules apply to every screen this fork adds or changes.
 - **2026-12-30**: Merged upstream `v0.1.8055` (`3e7387bcb0b96ce19a7586787f41aa8277a8d5fb`), tag `v0.1.8055-aigo.1`. Resolved 1 conflict (`internal/gui/assets/plugins/gateway/keys.js`: upstream's key icons, drawn on the rows that P5 leaves in the list). P1-P5 patches retained. Added a test that a fast mode costing extra never starts unasked (P8 replaced it).
 - **2026-12-30**: Added P7 on `v0.1.8055`, tag `v0.1.8055-aigo.2`: a Claude Code run's turn goes as soon as it can, and quick starts go together. No request without tools in 144 new conversations under a slow tool server, busy CPUs and parallel starts, where the same code without the check lost them in 47 of 72.
 - **2026-12-30**: Added P8 on `v0.1.8055`, tag `v0.1.8055-aigo.3`: a Claude account neither offers nor runs the fast mode that is billed beyond the plan.
+- **2026-12-31**: Merged upstream `v0.1.8094` (`4c2d795e3eb3c2e76654a008714441f10fb876e8`), tag `v0.1.8094-aigo.1`. Clean merge, no conflicts. P1-P5, P7 and P8 patches retained. All P1-P5, P7 and P8 verification and Linux arm64 `nogui` build passed.
