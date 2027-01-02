@@ -235,6 +235,7 @@ var cliForRoute = map[string]string{
 	"POST /api/settings/search-key":        "magpie search",
 	"POST /api/settings/search-count":      "magpie search count",
 	"POST /api/settings/update-mirror":     "magpie update mirror",
+	"POST /api/settings/unmasked-projects": "magpie settings unmasked-projects",
 	"POST /api/sync":                       "magpie sync",
 	"GET /api/artifacts":                   "magpie artifacts",
 	"POST /api/artifacts/meta":             "magpie artifacts rename",
@@ -723,6 +724,7 @@ var notYet = map[string]string{
 	"GET /api/gateway/remote-plan":               U,  // trace.go: a Remote magpie's routing group, hung under its leaf on Routing's stage
 	"GET /api/gateway/remote-route":              U,  // trace.go: a Remote magpie's routing behind one step, read when Routing's fold opens
 	"GET /api/gateway/route":                     U,  // trace.go
+	"GET /api/gateway/session-trace":             U,  // trace.go: one session's requests, drawn as Routing's model trace
 	"GET /api/gateway/trace":                     U,  // trace.go
 	"POST /api/gateway/session-titles":           U,  // trace.go
 	"POST /api/gateway/unrest":                   U,  // trace.go

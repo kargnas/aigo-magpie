@@ -60,7 +60,7 @@ import (
 func init() { gateway.MCPHub = theHub{} }
 
 // HubEntry is the name of the one entry the hub is given to an agent by.
-const HubEntry = "magpie"
+const HubEntry = gateway.HubEntry
 
 // hubIdle is how long a server the hub started is kept with no call.
 var hubIdle = 10 * time.Minute
@@ -167,7 +167,7 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	if t.MCP != nil && t.MCP.Format == fmtPiNative {
 		s.about = gateway.HubLine(hubAbouts(ss))
 		for _, a := range ss {
-			for _, n := range ownDirect(a) {
+			for _, n := range shownDirect(a) {
 				s.direct = append(s.direct, gateway.HubToolName(a.Name, n))
 			}
 		}
@@ -536,6 +536,25 @@ func isMemory(s *Server) bool {
 	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "memory"
 }
 
+// openToSent is whether a run a comment on a page started may call s: of
+// magpie's own servers the artifacts and web search alone, as at the
+// gateway's own routes (gateway.SentClosed), run by a command or reached by
+// a URL, and no other magpie's router, which has them all. A server the
+// user added is the agent's own rules'.
+func openToSent(s *Server) bool {
+	if s.Remote() {
+		u, err := url.Parse(s.URL)
+		return s.Bridge == "" && (err != nil || !strings.HasPrefix(u.Path, ownMCPPaths) || u.Path == gateway.SearchMCPPath)
+	}
+	if !ownServer(s) && !strings.HasPrefix(serverKey(s), "magpie mcp ") {
+		return true
+	}
+	return len(s.Args) > 1 && (s.Args[1] == "artifacts" || s.Args[1] == "search")
+}
+
+// ownMCPPaths begins every route of magpie's own MCP servers.
+const ownMCPPaths = "/mcp/magpie/"
+
 // ownRoute is the gateway's own route that serves what s, one of magpie's
 // own servers that passes each call on to it, does (HubServer's Own): ""
 // for any other server. It is known by its arguments, as isSelf knows it.
@@ -632,6 +651,9 @@ func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
 					continue
 				}
 				t = d.Relax(name, t)
+				if slices.Contains(s.ShownTools, name) {
+					t = gateway.HubAlwaysLoad(t)
+				}
 				lists[i] = append(lists[i], gateway.HubTool{Server: s.Name, Tool: name, Spec: t, Roots: wantsCaller(s, name), Client: wantsClient(s), Wait: s.callWait()})
 			}
 		}()
@@ -675,6 +697,9 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 	if slices.Contains(s.DisabledTools, tool) {
 		return nil, errors.New("the tool is turned off in magpie's Library")
 	}
+	if gateway.HubCallerOf(ctx).Sent != "" && !openToSent(s) {
+		return nil, errors.New(gateway.SentClosed)
+	}
 	// the router asks the gateway for it as this computer's own, so who
 	// asked is judged here, where every way to the router's tools passes
 	if readsVideo(s, tool) {
@@ -693,6 +718,14 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 			meta = map[string]any{}
 		}
 		meta[gateway.HubBaseMeta] = c.Base
+	}
+	if c := gateway.HubCallerOf(ctx); c.Sent != "" && serverKey(s) == artifactsKey {
+		// the call comes to the gateway again from magpie's own process:
+		// that it is a run's that a comment started goes with it (#12166)
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta[gateway.HubSentMeta] = c.Sent
 	}
 	if c := gateway.HubCallerOf(ctx); c.Session != "" && keepsSession(s) {
 		if meta == nil {
@@ -858,7 +891,7 @@ var hubPool = struct {
 func hubKey(s *Server) string {
 	// with the opt-outs it is started with: turning them off starts it again
 	c := *noTrack(s.live())
-	c.Agents, c.DisabledTools, c.ToolDefaults, c.Accounts, c.Account = nil, nil, nil, nil, ""
+	c.Agents, c.DisabledTools, c.ShownTools, c.ToolDefaults, c.Accounts, c.Account = nil, nil, nil, nil, nil, ""
 	b, _ := json.Marshal(c)
 	// the sign-in in use too: another account is another to start
 	in := s.Transport == "http" && mcpauth.SignedIn(s.Name, s.URL)

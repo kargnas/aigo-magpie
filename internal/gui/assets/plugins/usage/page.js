@@ -296,10 +296,13 @@ function loginUsageOf(agent) {
   const u = (loginUsage[agent] ||= {});
   if (!u.loading && !(Date.now() - (u.at || 0) < 60000)) {
     u.loading = (async () => {
+      // the note of an account at its cap, drawn with the readings
+      const note = import(new URL("capheld.js", document.baseURI).href).catch(() => {});
       // one dropped on the way (signed out, signed in anew) is asked no more
       for (let n = 0, more = true; more && n < 20 && loginUsage[agent] === u; n++) {
         more = false;
         try { u.data = await api("login/usage?agent=" + agent, undefined, (h) => more = h.get("X-Magpie-Reading")) || {}; } catch { u.data ||= {}; }
+        await note;
         if (more) { redrawAccounts(agent); await new Promise((r) => setTimeout(r, 1500)); }
       }
       u.at = Date.now(); u.loading = null;
@@ -2199,10 +2202,11 @@ function overviewCards(list) {
 }
 // A provider's cards can be shown inside another's on the Overview
 // (FrankYa25198244 on X: a relay's own quota source, a custom provider
-// kept for its numbers, on the card of the provider it pays for), from the
-// card's menu (Merge into…), kept in magpie's settings (usageBound, from's
-// provider id to the one whose card takes it). Only what the Overview
-// draws: routing, keys, alerts and the quota history keep each apart, and
+// kept for its numbers, on the card of the provider it pays for; 长安 on
+// Discord: a provider's spend too, and a card that holds others, which go
+// along), from the card's menu (Merge into…), kept in magpie's settings
+// (usageBound, from's provider id to the one whose card takes it). Only
+// what the Overview draws: routing, keys, alerts and the quota history keep each apart, and
 // the table, the tray panel and the menu bar draw them apart. Each keeps
 // its own rows, resets and curves in a box of its own under the card's;
 // the card adds what magpie counted of its provider in the period, which a
@@ -2214,7 +2218,7 @@ const knownProviders = () => (providers || providersEarly?.got)?.providers || nu
 // usageBoundTo: the provider q's card goes on, or "": one bound to itself,
 // to one bound on, or to one magpie no longer has is shown on its own
 function usageBoundTo(q) {
-  const on = state.settings?.usageBound || {}, to = !q.spend && on[q.provider], list = knownProviders();
+  const on = state.settings?.usageBound || {}, to = on[q.provider], list = knownProviders();
   return to && to !== q.provider && !on[to] && (!list || list.some((p) => p.id === to) || quotas?.some((x) => x.provider === to)) ? to : "";
 }
 // boundCards: the Overview's cards in order, each bound provider's on the
@@ -2308,7 +2312,7 @@ function drawBound(card, first, part) {
   }
   // a remote's card: its accounts' figures alone
   if (!usage || first.remote) return;
-  card.querySelector(".quota-spend")?.remove();
+  card.querySelector(":scope > .quota-spend")?.remove();
   const row = spendRow({ provider: first.provider, spend: usage.providers?.find((g) => g.id === first.provider) || { calls: 0 } });
   row.title = t("Calls through magpie in this period");
   card.append(row);
@@ -2551,7 +2555,7 @@ function quotaCardMenu(target, card, subs, from) {
     // a card shown inside another's, or the ones shown inside this one
     // their way back (boundCards)
     ...(subs[0].remote ? [] : subs[0].bound || []).map((g, i) => ({ name: t("Show {name} on its own", { name: quotaName(g[0]) }), literal: true, icon: MOVE_UP, sep: !i, run: () => bindQuotaCard(g[0].provider, "") })),
-    ...(subs[0].bound || subs[0].spend || who || peeked.length ? [] : [{ name: "Merge into…", icon: MERGE_INTO, sep: true, run: () => pickBound(anchor, subs[0]) }]),
+    ...(subs[0].made || subs[0].remote || who || peeked.length ? [] : [{ name: "Merge into…", icon: MERGE_INTO, sep: true, run: () => pickBound(anchor, subs[0]) }]),
     // the ones hidden already, from the menu that hid them
     ...(others ? [{ name: t("Show {n} Hidden", { n: others }), literal: true, icon: EYE, sep: true, run: (e) => openHidden(e, "quotaHid", () => { quotaHidOpen = true; renderQuotaHid(); }) }] : []),
   ]);
@@ -2816,10 +2820,12 @@ async function pickBound(anchor, q) {
     .map((x) => ({ ...x, note: x.name === x.id ? "" : x.id }));
   provCombo("provPop", anchor, { items, head: "Merge into", pick: (to) => bindQuotaCard(q.provider, to) });
 }
-// bindQuotaCard shows from's cards inside to's on the Overview, or on
-// their own again (to ""): drawn at once, put back if the save fails
+// bindQuotaCard shows from's cards inside to's on the Overview, the ones
+// inside its own with them, or on their own again (to ""): drawn at once,
+// put back if the save fails
 async function bindQuotaCard(from, to) {
   const prev = state.settings || {}, usageBound = { ...prev.usageBound };
+  if (to) for (const k in usageBound) if (usageBound[k] === from) usageBound[k] = to;
   if (to) usageBound[from] = to; else delete usageBound[from];
   state.settings = { ...prev, usageBound };
   renderQuotas();
@@ -3368,7 +3374,7 @@ function ledDetail(r) {
   if (ledFailed_(r)) {
     add("Status", r.status ? String(r.status) : "—", "bad");
     add("Error type", r.err_type, "bad");
-    add(r.source === "log" ? "Error" : "Upstream said", r.err, "said");
+    add(r.source === "log" ? "Error" : "Upstream said", t(r.err || ""), "said");
   } else {
     // how it went, here as well as in the row's last column, which a narrow
     // window leaves out of sight (#799)
@@ -3384,6 +3390,15 @@ function ledDetail(r) {
     dd.append(go);
     dl.append(el("dt", "", t("Routing")), dd);
   }
+  // sent as written while the rest is masked, for the project it was made
+  // in (Projects not masked, #10565), which only its route keeps
+  if (r.route_id && !r.computer && window.routeOf) {
+    const after = dl.lastElementChild;
+    window.routeOf(r.route_id, r.t).then((route) => {
+      if (typeof route?.unmasked !== "string" || !route.unmasked || after.parentNode !== dl) return;
+      after.after(el("dt", "", t("Masking")), el("dd", "led-unmasked", t("Off for the project {project}", { project: route.unmasked })));
+    });
+  }
   if (r.computerName) add("Computer", r.computerName);
   // the client's own name, for one the user counts as an agent (#1958)
   add("Client", r.client);
@@ -3394,7 +3409,7 @@ function ledDetail(r) {
   // In leaves the cache out, as Anthropic counts it.
   if (r.usage_unknown) add("Tokens", t("The reply didn't say how many tokens it used"), "led-tokens");
   else if (r.in || r.out || r.cache_read || r.cache_write || !ledFailed_(r)) {
-    add("Tokens", t("{i} in · {o} out · {r} cache read · {w} cache creation", { i: ledNum(r.in || 0), o: ledNum(r.out || 0), r: ledNum(r.cache_read || 0), w: ledNum(r.cache_write || 0) }) + cacheTTLs(r, ledNum) + (r.cache_unknown ? " · " + t("The vendor doesn't count the cache") : ""), "led-tokens");
+    add("Tokens", t("{i} in · {o} out · {r} cache read · {w} cache creation", { i: ledNum(r.in || 0), o: ledNum(r.out || 0), r: ledNum(r.cache_read || 0), w: ledNum(r.cache_write || 0) }) + cacheTTLs(r, ledNum) + (r.cache_unknown ? " · " + t("No cache is counted for this request") : ""), "led-tokens");
   }
   if (r.priced) add("Cost", fmtCost({ cost: r.cost, unpriced: 0 }, r.provider));
   if (r.credits != null) add("Credits", ledCredits({ credits: r.credits, credited: 1 }).textContent);
@@ -4228,6 +4243,10 @@ function ledLines(g, Y, x0, slot, segs) {
   for (const [key, color, vs] of parts) {
     if (vs.some((v) => v > 0)) series(key, color, vs, under);
   }
+  // one folded into Other, while the ranking has it stand out. The one drawn
+  // before it is gone, so it goes under the last of the chart's own
+  const last = head;
+  return (k) => { head = last; series(k, "var(--faint)", pts.map((p) => ledPart(metric, p.by?.[split]?.[k] || {})), under); };
 }
 
 function drawLedTrend() {
@@ -5349,13 +5368,13 @@ function renderLedger() {
     } else td(fmtN(r.in || 0), "n", exactN(r.in));
     if (!unknownUse) td(fmtN(r.out || 0), "n", tipOf(exactN(r.out), r.reasoning ? t("{n} reasoning, inside output", { n: ledNum(r.reasoning) }) : ""));
     // a vendor that counts no cache wrote and read none we know of, not 0 (#3464)
-    if (r.cache_unknown || unknownUse) for (let i = 0; i < 2; i++) td("—", "n faint", unknownUse || t("The vendor doesn't count the cache"));
+    if (r.cache_unknown || unknownUse) for (let i = 0; i < 2; i++) td("—", "n faint", unknownUse || t("No cache is counted for this request"));
     else {
       td(fmtN(r.cache_write || 0), "n" + (r.cache_write ? "" : " faint"), tipOf(exactN(r.cache_write), cacheTTLs(r, ledNum).replace(/^ · /, "")));
       td(fmtN(r.cache_read || 0), "n" + (r.cache_read ? "" : " faint"), exactN(r.cache_read));
     }
     const hit = ledHitText(ledCacheHit(r));
-    td(hit || "—", "n cache-hit" + (hit ? "" : " faint"), r.cache_unknown ? t("The vendor doesn't count the cache") : tipOf(hit && ledHitTip(r), t("Cache hit rate") + ": " + t("The share of the prompt read from the cache")));
+    td(hit || "—", "n cache-hit" + (hit ? "" : " faint"), r.cache_unknown ? t("No cache is counted for this request") : tipOf(hit && ledHitTip(r), t("Cache hit rate") + ": " + t("The share of the prompt read from the cache")));
     // what the reply said it cost in its plan's credits (WorkBuddy's
     // usage.credit, #2512), on its own row as on the ranking's line
     // (jiabubu on Discord): in place of the dash a plan's model has for a
@@ -5412,7 +5431,7 @@ function renderLedger() {
     st.append(el("i", "dot"), document.createTextNode(word));
     td(st, "", [r.handed_on && t("This try failed and the request was handed on to the next: the request is counted by how it ended, not by this try"),
       r.canceled && t("Canceled by the agent before an answer came: a reply stopped, or a message sent while it was coming. Not counted as failed."),
-      bad ? (r.err || t("Failed: the agent was answered {status}", { status: r.status })) : ""].filter(Boolean).join("\n"));
+      bad ? (t(r.err || "") || t("Failed: the agent was answered {status}", { status: r.status })) : ""].filter(Boolean).join("\n"));
     // a click that ends a text selection is the reader copying, not asking
     tr.onclick = (e) => { if (!String(getSelection() || "")) ledReqOpen(r, e); };
     tr.onkeydown = (e) => { if (e.target === tr && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); ledReqOpen(r, e); } };
@@ -7039,10 +7058,18 @@ function renderSessSkills() {
 // under the name (.us-stack): there each bar is the row's width
 const USAGE_BAR_LISTS = [["#usageAgents", "#usageAgentsHid .list"], ["#usageModels"], ["#usageAccounts"], ["#usageKeys"]];
 const USAGE_PHONE = "(max-width: 760px), (pointer: coarse) and (max-width: 1024px)";
+// A list out of sight has no width: it stays lined up, and comes back so in
+// the page's first picture, unless the page is written another way since
+// (usageLook: the font, the text size, the language). Its width with its
+// border, as usW is: without it every word from here was a new width.
+let usageLined = "";
+const usageLook = () => document.documentElement.lang + document.documentElement.style.cssText;
 const usageBarsResized = new ResizeObserver((es) => {
-  if (es.some((e) => Math.abs(e.contentRect.width - (e.target.usW || 0)) > 0.5)) usageLineUp();
+  const seen = es.filter((e) => e.contentRect.width);
+  if (seen.some(({ target: b, borderBoxSize: [box] }) => Math.abs(box.inlineSize - (b.usW || 0)) > 0.5) || seen.length && usageLined !== usageLook()) usageLineUp();
 });
 function usageLineUp() {
+  usageLined = usageLook();
   const groups = USAGE_BAR_LISTS.map((g) => g.map((s) => $(s)).filter((b) => b?.isConnected));
   for (const b of groups.flat()) usageBarsResized.observe(b);
   lineUpBars(groups);
@@ -7492,7 +7519,16 @@ function cardsShownFor(p) {
 // USAGE_NARROW: the narrowest a card is read at, in the columns Settings
 // asks for.
 const USAGE_MIN = 260, USAGE_NARROW = 125, USAGE_GAP = 7;
+// usagePacked: how the cards stand: n columns, of the most and least that fit
+// the width, for these keys; set: Settings' own number; hs: the heights they
+// are packed at; from: the width and the heights n was chosen by, before a
+// card was opened or folded (null while cards were still to come); tall:
+// each card's height as packed, and each part's of a card held taller than
+// it is; away: the page has been out of sight since.
 let usagePacked = null, usagePackFrame = 0;
+// to the 1/64px both engines lay out in: a box's place on the screen puts
+// 95.00003 for 95 in WebKit, and a card gained a row
+const usageTallOf = (e) => Math.round(e.getBoundingClientRect().height * 64) / 64;
 // usageTall: each card's height as last drawn in full, by its key, kept
 // for the next start (magpie.usageCardTall). A card still
 // waiting on its read or its curve (usageWaiting) is packed and
@@ -7561,49 +7597,73 @@ function packUsage() {
     const empty = ends.reduce((s, e) => s + tall - (e - USAGE_GAP), 0) * (width - (n - 1) * USAGE_GAP) / n;
     return { n, at, tall, empty };
   };
-  let held = [];
+  let held = [], own = [], stood = 0;
   const heights = (n) => {
-    for (const c of cards) c.style.minHeight = "";
+    for (const c of cards) if (c.style.minHeight) c.style.minHeight = "";
     fitQuota([...list.querySelectorAll(".quota-windows")]);
-    const hs = cards.map((c) => c.getBoundingClientRect().height);
+    own = cards.map(usageTallOf);
+    const hs = [...own];
     held = usageWaits(cards, hs);
+    stood = n;
     return foldedHeights(cards, hs, n);
   };
   const columns = (n) => {
     list.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
     list.classList.toggle("slim", !!cardColumns && n > 1 && (width + USAGE_GAP) / n - USAGE_GAP < USAGE_MIN);
   };
-  let best;
-  if (usagePacked && usagePacked.most === most && usagePacked.least === least && usagePacked.keys === keys && list.classList.contains("packed")) {
+  const was = usagePacked && usagePacked.most === most && usagePacked.least === least && usagePacked.keys === keys && list.classList.contains("packed") ? usagePacked : null;
+  const high = (p) => p.at.map(([, , h]) => h).join();
+  const tried = new Map();
+  let best, from = was?.from || null;
+  if (was && (!was.away || from?.width === width)) {
     // the same cards, as many columns fitting: the columns as they are, a
     // fixed number's narrower or wider with the window
-    if (cardColumns) columns(usagePacked.n);
-    best = place(usagePacked.n, heights(usagePacked.n));
-  } else {
+    if (cardColumns) columns(was.n);
+    best = place(was.n, heights(was.n));
+    // back on the page the number is chosen anew, unless the cards are as
+    // tall as when it was: the same would come out
+    if (was.away && from.hs !== high(best)) { tried.set(was.n, best); best = null; }
+  }
+  if (!best) {
     list.classList.remove("packed");
-    for (const c of cards) c.style.gridArea = "";
+    for (const c of cards) if (c.style.gridArea) c.style.gridArea = "";
     // while cards are still to come, the columns they were last seen
     // whole in ("#" + how many fit): the heights kept are that width's
     const waits = cards.some((c) => usageWaiting(c.dataset.key)), kept = usageTall["#" + most];
-    for (let n = most; n >= least; n--) {
-      if (waits && kept && n !== kept && kept >= least && kept <= most) continue;
+    const by = [];
+    for (let n = most; n >= least; n--) if (!(waits && kept && n !== kept && kept >= least && kept <= most)) by.push(n);
+    // the number they were last seen in is measured last: chosen again, as
+    // it mostly is, the cards stand in it already
+    const last = was?.n || kept;
+    for (const n of [...by].sort((a, b) => (a === last) - (b === last))) {
+      if (tried.has(n)) continue;
       columns(n);
-      const p = place(n, heights(n));
-      if (!best) best = p;
-      else if (p.tall <= best.tall * 1.3 && p.empty < best.empty * 0.6) best = p;
+      tried.set(n, place(n, heights(n)));
     }
-    // measured again: a count beside its name or under it is the width's
-    columns(best.n);
-    best = place(best.n, heights(best.n));
+    for (const n of by) {
+      const p = tried.get(n);
+      if (!best || p.tall <= best.tall * 1.3 && p.empty < best.empty * 0.6) best = p;
+    }
+    // measured again if they stand in another: a count beside its name or
+    // under it is the width's
+    if (stood !== best.n) {
+      columns(best.n);
+      best = place(best.n, heights(best.n));
+    }
+    from = waits ? null : { width, hs: high(best) };
   }
-  usagePacked = { most, least, keys, n: best.n };
   if (!cardColumns && !held.some(Boolean) && !cards.some((c) => usageWaiting(c.dataset.key)) && usageTall["#" + most] !== best.n) { usageTall["#" + most] = best.n; usageTallKeep(); }
+  const shut = usageShut(cards), tall = new Map(), stands = cards.map((c, i) => c.dataset.folded == 1 || shut || held[i]);
+  cards.forEach((c, i) => {
+    tall.set(c, stands[i] ? best.at[i][2] : own[i]);
+    if (stands[i]) for (const part of c.children) tall.set(part, usageTallOf(part));
+  });
+  usagePacked = { most, least, keys, n: best.n, set: cardColumns, width, hs: high(best), from, tall };
   list.classList.add("packed");
-  const shut = usageShut(cards);
   best.at.forEach(([c, top, h], i) => {
     const area = `${top + 1} / ${c + 1} / span ${Math.max(1, h)} / span 1`;
     if (cards[i].style.gridArea !== area) cards[i].style.gridArea = area;
-    const min = cards[i].dataset.folded == 1 || shut || held[i] ? h + "px" : "";
+    const min = stands[i] ? h + "px" : "";
     if (cards[i].style.minHeight !== min) cards[i].style.minHeight = min;
   });
   // the cards drawn anew or moved to another column: the one being read
@@ -7705,11 +7765,31 @@ function creditDays(daily, named) {
 // a card's height or the page's width moved: packed on the next frame (in
 // the observer's call WebKit reports a ResizeObserver loop). What is in a
 // card is watched too, so one that only shrinks is packed again (#2059).
-const usagePack = new ResizeObserver(() => { if (!usagePackFrame) usagePackFrame = requestAnimationFrame(packUsage); });
+// Sizes as they were packed ask for nothing: the first word on cards just
+// drawn, or a page back in sight. One gone out of sight stays packed, so it
+// comes back as it was.
+const usagePack = new ResizeObserver((told) => {
+  if (usagePackFrame) return;
+  const p = usagePacked, list = $("#subscriptionUsage"), width = list?.clientWidth;
+  if (!width) { if (p) p.away = true; return; }
+  const as = ({ target: e, borderBoxSize: [box] }) => {
+    if (e === list) return true;
+    const h = p.tall.get(e);
+    // a part of a card as tall as itself: the card's own height tells
+    if (h === undefined) return p.tall.has(e.parentNode) && !e.parentNode.style.minHeight;
+    return Math.abs(box.blockSize - h) < 1 / 32;
+  };
+  // (back in sight after a card was opened or folded, the number of columns
+  // is chosen anew)
+  if (p && p.width === width && p.set === cardColumns && (!p.away || p.from?.width === width && p.from.hs === p.hs) && told.every(as)) { p.away = false; return; }
+  usagePackFrame = requestAnimationFrame(packUsage);
+});
 // A late module can grow a card between frames. ResizeObserver runs
 // after layout, too late for the first frame with the new lines. Pack
-// when that module finishes drawing the last account, once per draw.
+// when that module finishes drawing the last account, once per draw. Of
+// several on their way the last one packs for all, or the next frame does.
 const packedDraws = new WeakSet();
+let packsLate = 0;
 function packUsageNow(list) {
   drawFoldAll();
   packUsage();
@@ -7717,7 +7797,8 @@ function packUsageNow(list) {
     const draw = modWait[name];
     if (!draw || packedDraws.has(draw)) continue;
     packedDraws.add(draw);
-    draw.then(packUsage);
+    packsLate++;
+    draw.finally(() => { if (--packsLate) usagePackFrame ||= requestAnimationFrame(packUsage); else packUsage(); });
   }
   usagePack.disconnect();
   usagePack.observe(list);

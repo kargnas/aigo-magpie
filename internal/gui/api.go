@@ -57,8 +57,10 @@ import (
 	"github.com/yetone/magpie/internal/netfs"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/notices"
+	"github.com/yetone/magpie/internal/ownenv"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/profile"
+	"github.com/yetone/magpie/internal/projectmask"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/sessions"
@@ -439,8 +441,13 @@ type partlyRead struct {
 }
 
 type stateJSON struct {
-	Agents   []agentJSON   `json:"agents"`
-	Clients  []clientJSON  `json:"clients"` // who a request may come from, by id
+	Agents  []agentJSON  `json:"agents"`
+	Clients []clientJSON `json:"clients"` // who a request may come from, by id
+	// Callers are the clients magpie knows no agent for: the ones the user
+	// named, by a look of their own or by the gateway key they send, and the
+	// apps found (namedClients). A page draws a request from one by it, and
+	// still lets the user name it, as it doesn't an agent of Clients.
+	Callers  []clientJSON  `json:"callers,omitempty"`
 	Profiles []profileJSON `json:"profiles"`
 	Catalog  string        `json:"catalog"`
 	Notice   string        `json:"notice,omitempty"` // advice after a change, e.g. "restart Codex"
@@ -1243,7 +1250,7 @@ func settingsState() settingsJSON {
 	s.Settings.Proxies, s.SavedProxies = nil, savedProxies() // passwords stay on disk
 	s.NoAccountsEnv = settings.AccountDiscoveryOff() && !s.NoAccountDiscovery
 	for _, name := range []string{"MAGPIE_OTEL_ENABLED", "MAGPIE_OTEL_ENDPOINT", "MAGPIE_OTEL_HEADERS", "MAGPIE_OTEL_METRICS", "MAGPIE_OTEL_BODIES", "MAGPIE_OTEL_BODIES_WHOLE", "MAGPIE_OTEL_SESSIONS"} {
-		if _, ok := os.LookupEnv(name); ok {
+		if _, ok := ownenv.Lookup(name); ok {
 			s.OTelEnv = true
 		}
 	}
@@ -4124,6 +4131,39 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// the projects sent unmasked while masking is on (#10565): a folder
+	// listed, one taken off, or both. A field left out changes nothing
+	mux.HandleFunc("POST /api/settings/unmasked-projects", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Add    string `json:"add"`
+			Remove string `json:"remove"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Add != "" {
+			dir, err := projectmask.Typed(in.Add)
+			if err == nil {
+				_, _, err = projectmask.Add(dir)
+			}
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+		}
+		if in.Remove != "" {
+			dir, err := projectmask.Typed(in.Remove)
+			if err == nil {
+				_, err = projectmask.Remove(dir)
+			}
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+		}
+		writeJSON(rw, settingsState())
+	})
 	// the GitHub token the library's requests to GitHub carry: set, or
 	// taken away with ""
 	mux.HandleFunc("POST /api/settings/github-token", func(rw http.ResponseWriter, r *http.Request) {
@@ -4653,7 +4693,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	speedsAPI(mux)
 	modelPriceRoutes(mux)
 	devListen(mux)
-	return noFramedAPI(held(mux))
+	return noFramedAPI(slowReads(held(mux), slowAfter))
 }
 
 // noFramedAPI turns away a request for /api that no page of the window's
@@ -4798,6 +4838,9 @@ func state() stateJSON {
 	all := heldAgents()
 	for _, a := range agent.ClientsIn(all) {
 		s.Clients = append(s.Clients, clientJSON{ID: a.ID, Name: a.Name, Icon: a.Icon})
+	}
+	for _, a := range namedClients() {
+		s.Callers = append(s.Callers, clientJSON{ID: a.ID, Name: a.Name, Icon: a.Icon})
 	}
 	detected := agent.DetectedIn(all)
 	ranBy := agent.RanBy(detected)
@@ -5355,6 +5398,12 @@ func fail(rw http.ResponseWriter, err error) {
 	if errors.As(err, &noHandler) {
 		out["code"], out["app"], out["exe"], out["said"] = "no_link_handler", noHandler.App, noHandler.Exe, linkSaid[noHandler.Exe != ""]
 	}
+	// Lody's own command, which adds magpie where there is no app to open a
+	// link, as on a server
+	var lodyImport *agent.LodyImportError
+	if errors.As(err, &lodyImport) {
+		out["code"], out["app"], out["command"], out["why"], out["said"] = "lody_import", "Lody", lodyImport.Command, lodyImport.Said, lodySaid(lodyImport)
+	}
 	// a save refused because a folder on the way to magpie's own isn't the
 	// user's: the window offers to make it theirs again
 	if permissionDenied(err) {
@@ -5552,8 +5601,8 @@ func editRedactRule(rules []redact.Rule, at int, was, to redact.Rule) ([]redact.
 
 // bindUsage is the user's UsageBound with from's cards shown inside to's
 // on the Overview, or on their own again when to is "". One level only: a
-// provider is not bound to itself, to one bound on, nor while others are
-// shown inside its own card.
+// provider is not bound to itself nor to one bound on, and the ones shown
+// inside from's own card go inside to's with it.
 func bindUsage(m map[string]string, from, to string) (map[string]string, error) {
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 	if from == "" {
@@ -5575,7 +5624,7 @@ func bindUsage(m map[string]string, from, to string) (map[string]string, error) 
 	}
 	for k, v := range out {
 		if v == from {
-			return nil, fmt.Errorf("%s shows %s inside its card", from, k)
+			out[k] = to
 		}
 	}
 	out[from] = to
@@ -5744,6 +5793,27 @@ func sizeName(n int64) string {
 var linkSaid = map[bool]string{
 	false: "Nothing on this computer opens {app}'s links, so {app} didn't open: open {app} once or install it again, then click Add magpie again",
 	true:  "Nothing on this computer opens {app}'s links, so {app} didn't open: open {app} once or install it again, then click Add magpie again ({exe})",
+}
+
+// lodyAddedSaid is said when Lody's own command added magpie; lodyNoneSaid,
+// lodyWhySaid and lodyKeySaid when it didn't (agent.LodyImportError). They
+// are i18n.js keys like linkSaid's, with {app}, {command} and {why} filled
+// from the reply.
+const (
+	lodyAddedSaid = "Added magpie to {name}"
+	lodyNoneSaid  = "Nothing on this computer opens {app}'s links. With the {app} app here, open it once, then click Add magpie again; on a server, run {command}"
+	lodyWhySaid   = "{app} didn't add magpie: {why}. To try it yourself, run {command}"
+	lodyKeySaid   = "{app} can't add magpie while the gateway asks this computer's agents for a key: {app}'s import has no place for one"
+)
+
+func lodySaid(e *agent.LodyImportError) string {
+	switch {
+	case e.Key:
+		return lodyKeySaid
+	case e.Said != "":
+		return lodyWhySaid
+	}
+	return lodyNoneSaid
 }
 
 // appOutJSON is Codex on magpie while its ChatGPT account is used up: the

@@ -34,10 +34,16 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import readline from "node:readline"
 import { Duplex } from "node:stream"
 import tls from "node:tls"
 import { pathToFileURL } from "node:url"
+
+// What magpie set for this Bun alone (oneTranspiler in host.go) is not for
+// the programs the plugins start.
+if (process.env.MAGPIE_HOST_ONLY) {
+  delete process.env[process.env.MAGPIE_HOST_ONLY]
+  delete process.env.MAGPIE_HOST_ONLY
+}
 
 const rpcWrite = process.stdout.write.bind(process.stdout)
 
@@ -4236,6 +4242,8 @@ async function importFiles({ provider, texts, proxy }, signal) {
   const list = (Array.isArray(got) ? got : got ? [got] : []).slice(0, IMPORT_MOST)
   const results = []
   for (const r of list) {
+    await new Promise((go) => setImmediate(go)) // a cancel is read between two
+    if (signal?.aborted) break // no more is kept; what was is told
     const user = typeof whoOf(r) === "string" ? whoOf(r).slice(0, 200) : ""
     if (!r || r.type !== "success") {
       results.push({ status: "failed", user, error: failed(r).error || `${provider} didn't take it` })
@@ -4796,18 +4804,34 @@ async function renewLocked(provider, key, a, was) {
 
 // ---- requests ----------------------------------------------------------------
 
+// NO_SERVER begins the error of a request for a provider no plugin here
+// signs in to (noServer in unloaded.go).
+const NO_SERVER = "no loaded plugin serves "
+
 // options is what the provider's auth loader returned for the account at
 // key, run once per sign-in as OpenCode runs it once per start. Run in
 // the account's scope, whatever the loader keeps (its fetch) saves to it.
 async function options(provider, key) {
+  // no plugin here signs in to provider: the one that does failed as it
+  // loaded, or its folder couldn't be read (magpie still lists the
+  // provider, from what it kept of it). Its fetch and its base URL are the
+  // plugin's to say, so the request has nowhere to go: sent with Bun's own
+  // fetch, the conversation and the account's key went to the address the
+  // plugin's config names, a placeholder its fetch never lets a request
+  // reach (#11746)
+  const served = auths().get(provider)
+  if (!served) throw new Error(NO_SERVER + provider)
   await fresh(provider, key)
   // read first: a sign-in another magpie saved since drops the loader
   // made from the one before (noteAuth)
   const stored = readAuth()[key]
   if (loaders.has(key)) return loaders.get(key)
-  const a = auths().get(provider)?.auth
+  const a = served.auth
+  // an account signed out since the request picked it: its loader, whose
+  // fetch the request is for, has no sign-in to run on
+  if (a.loader && !stored) throw new Error(`${provider}: this account is signed out, so its request was not sent`)
   let opts = {}
-  if (a?.loader && stored) {
+  if (a.loader) {
     const p = await infoOf(provider, key)
     opts = (await inScope(provider, key, () => a.loader(async () => authCopy(key), JSON.parse(JSON.stringify(p))))) ?? {}
   }
@@ -5167,10 +5191,12 @@ function sdkHeaders(npm, key) {
 
 // bodyOf is the body as OpenCode hands it to a plugin's fetch: the string
 // the AI SDK built, as the plugins reshape only a string body. One that
-// isn't UTF-8 text stays bytes.
-function bodyOf(b64) {
-  if (!b64) return undefined
-  const b = Buffer.from(b64, "base64")
+// isn't UTF-8 text stays bytes. The record lets its bytes go here: kept on
+// it, they were there beside the text until the reply's end.
+function bodyOf(record) {
+  const b = record.sent
+  if (!b) return undefined
+  record.sent = undefined
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(b)
   } catch {
@@ -5235,13 +5261,15 @@ function callerOf(headers) {
 
 async function fetchAs(id, record, key, params) {
   const { controller: ctl, gate } = record
-  const { provider, model, npm, url, method, headers, body, session } = params
+  const { provider, model, npm, url, method, headers, session, bare } = params
   // the sign-in as the request found it, before its loader or magpie
   // renewed it: a 401 is judged against it (staleAccess)
   const before = key ? readAuth()[key] : undefined
   let replyURL
   try {
-    const o = await options(provider, key)
+    // a request of magpie's own (FetchRequest.Bare) is for no plugin's
+    // provider: Bun's fetch sends it as it is
+    const o = bare ? {} : await options(provider, key)
     checkFetch(record)
     const h = new Headers()
     for (const [k, v] of Object.entries(sdkHeaders(npm, o.apiKey))) h.set(k, v)
@@ -5289,7 +5317,7 @@ async function fetchAs(id, record, key, params) {
     const res = await f(url, {
       method: method ?? "POST",
       headers: h,
-      body: bodyOf(body),
+      body: bodyOf(record),
       signal: ctl.signal,
     })
     // A fetch hook can send to another host than the provider declared
@@ -5541,21 +5569,57 @@ const done = () => {
 
 const gatewayInflight = new Map() // RPC id -> AbortController
 // A sign-in's steps are given up on by magpie as a gateway request is
-// (host.go's cancellable): the user cancelled it, or it timed out. Its
-// answer is then nobody's, and it counts as done at once, whether the
-// plugin's wait ends or not (#5016).
+// (host.go's cancellable): the user cancelled it, or it timed out. It ends
+// at once, whether the plugin's wait does or not (signingIn, #5016), and is
+// answered all the same: magpie waits for what became of it, as an account
+// may have been kept before the abort was read (lastWord, #5532).
 const signInSteps = new Set(["authorize", "callback", "apiKey", "importFiles"])
 const signInInflight = new Map() // RPC id -> AbortController
 const rpcInflight = new Map() // an ordinary RPC's id -> its AbortController (#4678)
-const rl = readline.createInterface({ input: process.stdin, terminal: false })
-rl.on("line", (line) => {
-  if (!line.trim()) return
-  let msg
-  try {
-    msg = JSON.parse(line)
-  } catch {
-    return
+// magpie's messages come one a line. A fetch's body comes after its line as
+// the bytes it is, params.bytes of them (fetchLine in host.go): in the line,
+// in base64, a body was held as the line, the string parsed out of it and
+// the bytes of that, all before it was the text a plugin's fetch is given.
+let parts = [] // what has come of a line that hasn't ended
+let coming // the fetch whose body is being read: its msg, body and how much is here
+process.stdin.on("data", (chunk) => {
+  for (let at = 0; at < chunk.length; ) {
+    if (coming) {
+      const n = chunk.copy(coming.body, coming.n, at)
+      at += n
+      coming.n += n
+      if (coming.n < coming.body.length) return
+      const { msg, body } = coming
+      coming = undefined
+      take(msg, body)
+      continue
+    }
+    const end = chunk.indexOf(10, at)
+    if (end < 0) {
+      parts.push(at ? chunk.subarray(at) : chunk)
+      return
+    }
+    let line = chunk.subarray(at, end)
+    at = end + 1
+    if (parts.length) {
+      parts.push(line)
+      line = Buffer.concat(parts)
+      parts = []
+    }
+    let msg
+    try {
+      msg = JSON.parse(line.toString())
+    } catch {
+      continue // the newline after a body reads as an empty line
+    }
+    const n = msg.method === "fetch" ? msg.params?.bytes : 0
+    // of its own, not Buffer's pool, which would hold it past its use
+    if (n > 0) coming = { msg, body: Buffer.allocUnsafeSlow(n), n: 0 }
+    else take(msg)
   }
+})
+// take is one message of magpie's, a fetch's with its body.
+function take(msg, body) {
   if (msg.method === "abort") {
     const id = msg.params?.id
     const record = inflight.get(id)
@@ -5563,6 +5627,11 @@ rl.on("line", (line) => {
     gatewayInflight.get(id)?.abort()
     signInInflight.get(id)?.abort()
     rpcInflight.get(id)?.abort()
+    return
+  }
+  // magpie asks whether this thread is free (stuck.go): that it is read says so
+  if (msg.method === "ping") {
+    send({ event: "pong" })
     return
   }
   if (msg.method === "born") {
@@ -5616,6 +5685,7 @@ rl.on("line", (line) => {
       state: "setup", controller: new AbortController(),
       gate: makeGate(msg.params?.window > 0 ? msg.params.window : 512 << 10),
       pendingSend: null, readyCleanup: null, unconsumedBody: undefined,
+      sent: body,
     }
     inflight.set(id, record)
     // waiting for the host to be ready is the host's own await: an abort must
@@ -5641,21 +5711,16 @@ rl.on("line", (line) => {
   if (signInSteps.has(msg.method)) {
     const ctl = new AbortController()
     signInInflight.set(msg.id, ctl)
-    let over = false
-    const end = () => {
-      if (over) return
-      over = true
-      signInInflight.delete(msg.id)
-      done()
-    }
-    ctl.signal.addEventListener("abort", end, { once: true })
     bounded(ready ?? Promise.reject(new Error("the host has not been initialised")), ctl.signal)
       .then(() => handlers[msg.method](msg.params ?? {}, ctl.signal))
       .then(
-        (result) => { if (!ctl.signal.aborted) send({ id: msg.id, result: result ?? null }) },
-        (e) => { if (!ctl.signal.aborted) send({ id: msg.id, error: { message: String(e?.message ?? e) } }) },
+        (result) => send({ id: msg.id, result: result ?? null }),
+        (e) => send({ id: msg.id, error: { message: String(e?.message ?? e) } }),
       )
-      .finally(end)
+      .finally(() => {
+        signInInflight.delete(msg.id)
+        done()
+      })
     return
   }
   const wait = ready ?? Promise.reject(new Error("the host has not been initialised"))
@@ -5683,8 +5748,8 @@ rl.on("line", (line) => {
       rpcInflight.delete(msg.id)
       done()
     })
-})
-rl.on("close", () => {
+}
+process.stdin.on("end", () => {
   closed = true
   if (pending === 0) leave(0)
 })

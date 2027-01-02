@@ -980,6 +980,9 @@ function joinLink(s, box, url) {
 // browser without it gets nothing. The app's windows alone draw it; a
 // browser on the page can't turn it off under itself.
 let webPageState = null, webPagePort = null;
+// Network and sharing opened first shows with the rows its reads bring in
+// (setHold in app.js): Browser access or the passkeys, and Another magpie
+const netHold = (p) => setTab === "network" ? setHold(p) : p;
 // Each draw asks again, as a port another program held can come free; the
 // answer draws without asking.
 function renderWebPage(asked) {
@@ -988,10 +991,10 @@ function renderWebPage(asked) {
   head.hidden = box.hidden = web;
   // in a browser on the page, its passkeys stand in its place (passkeys.js)
   if (web) {
-    if (!asked) window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {});
+    if (!asked) netHold(window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {}));
     return;
   }
-  if (!asked) api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {});
+  if (!asked) netHold(api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {}));
   const s = webPageState;
   if (!s) return;
   const set = (body) => writingPrefs(api("web-page", body))
@@ -1062,6 +1065,7 @@ function remoteSays(m) {
   if (/turned the key away/.test(m)) return t("That magpie turned the key away: use the key in the link it printed");
   if (/doesn't let this computer in/.test(m)) return t("That magpie doesn’t let this computer in: add this computer’s address to its allowed addresses");
   if ((x = /^(\S+) is a name on the internet/.exec(m))) return t("{host} is a name on the internet: open it over https://, or the key crosses the network unencrypted", { host: x[1] });
+  if ((x = /^(\S+) is a public address/.exec(m))) return t("{host} is a public address: open it over https:// or through Tailscale, or the key crosses the internet unencrypted", { host: x[1] });
   if ((x = /^(\S+) isn't reached through Tailscale/.exec(m))) return t("{host} isn’t reached through Tailscale from this computer: turn Tailscale on, or open it over https://", { host: x[1] });
   if ((x = /^(\S+) is a Tailscale address, which a Mac opens over https:\/\/ only/.exec(m))) return t("{host} is a Tailscale address, which a Mac opens over https:// only: type the machine’s .ts.net name, or open it over https://", { host: x[1] });
   if ((x = /^(\S+)'s certificate isn't trusted/.exec(m))) return t("{host}’s certificate isn’t trusted by this computer", { host: x[1] });
@@ -1076,7 +1080,7 @@ function renderRemote(asked) {
   if (!box) return;
   head.hidden = box.hidden = web;
   if (web) return;
-  if (!asked) api("remote").then((r) => { remoteState = r; renderRemote(true); }).catch(() => {});
+  if (!asked) netHold(api("remote").then((r) => { remoteState = r; renderRemote(true); }).catch(() => {}));
   const s = remoteState;
   if (!s) return;
   const row = (name, ...tools) => {

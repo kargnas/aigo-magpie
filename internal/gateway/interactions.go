@@ -15,6 +15,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/jsonread"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -189,7 +190,15 @@ func ixGeminiBody(req ixRequest) ([]byte, error) {
 			}
 			decls = append(decls, d)
 		case "google_search":
-			tools = append(tools, map[string]any{"googleSearch": map[string]any{}})
+			search := map[string]any{}
+			for _, names := range [][]string{allowedNames, blockedNames} {
+				for _, k := range names { // the sites it is held to go along
+					if v, ok := t[k]; ok && v != nil {
+						search[k] = v
+					}
+				}
+			}
+			tools = append(tools, map[string]any{"googleSearch": search})
 		case "url_context":
 			tools = append(tools, map[string]any{"urlContext": map[string]any{}})
 		case "code_execution":
@@ -879,7 +888,7 @@ func (x *ixWriter) part(p gjson.Result) {
 			id = "call_" + newID()
 		}
 		args := fc.Get("args").Raw
-		if args == "" || !gjson.Valid(args) {
+		if args == "" || !jsonread.Valid(args) {
 			args = "{}"
 		}
 		step := map[string]any{"type": "function_call", "id": id, "name": fc.Get("name").String(), "arguments": map[string]any{}}

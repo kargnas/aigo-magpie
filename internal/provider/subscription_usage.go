@@ -217,11 +217,12 @@ type QuotaWindow struct {
 	// is ever gone by: nothing measures a pace by it (Pace,
 	// WithWindowStarts). Kept with the reading, as Span isn't.
 	Rolls bool `json:"rolls,omitempty"`
-	// AheadUntil is set on a window more of which is used than an even pace
-	// through it would have used by now, until time has caught up with
-	// what was used (aheadWindows): an account whose user keeps the window
-	// to its pace is held till then (cap_pace.go).
+	// AheadUntil is set on a window more of which is used than its pace has
+	// freed by now, until more than that is free (aheadWindows): an account
+	// whose user keeps the window to its pace is held till then
+	// (cap_pace.go). PaceFree, set with it, is the share free so far.
 	AheadUntil *time.Time `json:"aheadUntil,omitempty"`
+	PaceFree   float64    `json:"paceFree,omitempty"`
 	// CanPace is, for the GUI only (WithWindowStarts), set on a window its
 	// user can keep to its pace: one with a limit, whose length is known,
 	// though it may not have begun, and whose reset doesn't slide.
@@ -1330,7 +1331,9 @@ func claudeWrittenSince(dir string, t time.Time, depth int) bool {
 	for _, f := range files {
 		name := f.Name()
 		if strings.HasSuffix(name, ".jsonl") && !f.IsDir() {
-			fi, err := f.Info()
+			// os.Lstat, not f.Info(), here and for a subagent's: on Windows
+			// that has a file held open as it was when opened (#12048)
+			fi, err := os.Lstat(filepath.Join(dir, name))
 			if err != nil {
 				continue
 			}
@@ -1371,7 +1374,7 @@ func claudeSubagentWrittenSince(dir string, t time.Time, depth int) bool {
 			if depth > 0 && !strings.HasPrefix(name, "agent-") {
 				continue
 			}
-			if fi, err := f.Info(); err == nil && fi.ModTime().After(t) {
+			if fi, err := os.Lstat(filepath.Join(dir, name)); err == nil && fi.ModTime().After(t) {
 				return true
 			}
 		} else if depth < claudeTreeDepth && claudeFolder(dir, f) && claudeSubagentWrittenSince(filepath.Join(dir, name), t, depth+1) {
